@@ -1,19 +1,18 @@
 /*
  * ============================================================================
- * VEINOPTIX CLINICAL OS v4.2 - ESP32 Hardware Controller Firmware
+ * VeinOptix NIR-630nm Optical Sensor Controller (ESP32)
  * Team: VenoTech
  *
  * Pinout:
- *   - GPIO 25 : 1W 630nm Red LED Array MOSFET/Transistor Gate (PWM Output)
- *   - GPIO 34 : Potentiometer (ADC1 Input, 0-3.3V)
- *                 * Controls physical 1W LED PWM power AND screen penetration depth
- *                   (1.2 mm - 8.5 mm) + optical focus sharpness.
- *   - GPIO 26 : Clinical Mode / Power Push Button (INPUT_PULLUP -> Active LOW)
- *                 * Short press (< 2.0s) : Cycle 3 hospital scan modes
- *                   ("clinical_green" -> "bw_contrast" -> "dual_overlay")
- *                 * Long press  (>= 2.0s): Toggle optical emitter ON / OFF
+ *   - GPIO 25 : 1W 630nm/NIR Red LED MOSFET/Transistor PWM Output (0-255)
+ *   - GPIO 34 : Potentiometer (ADC1 Input -> intensity 0-100%, depth 1.2-8.5mm)
+ *   - GPIO 26 : Push Button (INPUT_PULLUP -> Active LOW)
+ *                 * Short press (< 2.0s) : Toggle optical mode
+ *                   ("raw_nir" <-> "green_projection")
+ *                 * Long press  (>= 2.0s): Toggle 1W LED emitter ON / OFF
  *
- * Streams JSON to http://<SERVER_IP>:5000/api/control every 100ms over Wi-Fi.
+ * Sends JSON telemetry (intensity, pwm_duty, mode, laser_active) over Wi-Fi
+ * to http://<SERVER_IP>:5000/api/control.
  * Compatible with both ESP32 Arduino Core 2.x and 3.x.
  * ============================================================================
  */
@@ -25,7 +24,7 @@
 // ===================== USER CONFIGURATION =====================
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-const char* SERVER_IP     = "192.168.139.145";  // Computer LAN IP running server.py
+const char* SERVER_IP     = "192.168.139.145";  // PC LAN IP running server.py
 const uint16_t SERVER_PORT = 5000;
 // ==============================================================
 
@@ -34,22 +33,21 @@ constexpr uint8_t PIN_LED_PWM = 25;
 constexpr uint8_t PIN_POT_ADC = 34;
 constexpr uint8_t PIN_BUTTON  = 26;
 
-// PWM Settings
+// PWM Settings (1W LED MOSFET Driver)
 constexpr uint32_t PWM_FREQ_HZ         = 5000;
-constexpr uint8_t  PWM_RESOLUTION_BITS = 8;    // 0 - 255
-constexpr uint8_t  PWM_CHANNEL         = 0;    // ESP32 Core 2.x
+constexpr uint8_t  PWM_RESOLUTION_BITS = 8;
+constexpr uint8_t  PWM_CHANNEL         = 0;  // ESP32 Core 2.x
 
-// Timing Constants (100ms Wi-Fi control telemetry cadence)
+// Timing Constants
 constexpr unsigned long CONTROL_POST_INTERVAL_MS = 100;
 constexpr unsigned long DEBOUNCE_MS              = 35;
 constexpr unsigned long LONG_PRESS_MS            = 2000;
 constexpr unsigned long WIFI_RETRY_INTERVAL_MS   = 5000;
 
-// 3 Hospital Scan Modes
+// 2 Optical Display Modes
 const char* MODES[] = {
-  "clinical_green",
-  "bw_contrast",
-  "dual_overlay"
+  "raw_nir",
+  "green_projection"
 };
 constexpr uint8_t MODE_COUNT = sizeof(MODES) / sizeof(MODES[0]);
 
@@ -57,6 +55,7 @@ constexpr uint8_t MODE_COUNT = sizeof(MODES) / sizeof(MODES[0]);
 bool     laserActive       = true;
 uint8_t  modeIndex         = 0;
 int      currentIntensity  = 72;
+uint8_t  currentPwmDuty    = 184;
 float    filteredAdc       = 2950.0f;
 
 // Button Debounce & Press Tracking
@@ -90,17 +89,18 @@ void writeLedPwm(uint8_t duty) {
 
 void applyPhysicalLedOutput() {
   if (!laserActive) {
+    currentPwmDuty = 0;
     writeLedPwm(0);
     return;
   }
   long duty = map(currentIntensity, 0, 100, 0, 255);
-  duty = constrain(duty, 0, 255);
-  writeLedPwm(static_cast<uint8_t>(duty));
+  currentPwmDuty = static_cast<uint8_t>(constrain(duty, 0, 255));
+  writeLedPwm(currentPwmDuty);
 }
 
 int readSmoothedIntensity() {
   uint32_t sum = 0;
-  constexpr int SAMPLES = 10;
+  constexpr int SAMPLES = 12;
   for (int i = 0; i < SAMPLES; i++) {
     sum += analogRead(PIN_POT_ADC);
   }
@@ -109,10 +109,6 @@ int readSmoothedIntensity() {
 
   int pct = static_cast<int>((filteredAdc / 4095.0f) * 100.0f + 0.5f);
   return constrain(pct, 0, 100);
-}
-
-float computePenetrationMm(int intensityPct) {
-  return 1.2f + (static_cast<float>(intensityPct) / 100.0f) * (8.5f - 1.2f);
 }
 
 void ensureWifiConnected() {
@@ -145,19 +141,19 @@ void handleButtonInput() {
         buttonPressStartMs = now;
         longPressTriggered = false;
       } else if (!longPressTriggered) {
-        // Short press cycles hospital scan mode
+        // Short press switches between Raw NIR Monochrome & Green Vein Projection
         modeIndex = (modeIndex + 1) % MODE_COUNT;
         Serial.printf("[BTN] Mode -> %s\n", MODES[modeIndex]);
       }
     }
   }
 
-  // Long press >= 2 seconds toggles optical emitter ON / OFF
+  // Long press >= 2 seconds toggles optical LED emitter ON / OFF
   if (stableBtnState == LOW && !longPressTriggered && (now - buttonPressStartMs) >= LONG_PRESS_MS) {
     longPressTriggered = true;
     laserActive = !laserActive;
     applyPhysicalLedOutput();
-    Serial.printf("[BTN] Long press -> Emitter %s\n", laserActive ? "ON" : "OFF");
+    Serial.printf("[BTN] Emitter -> %s\n", laserActive ? "ON" : "OFF");
   }
 }
 
@@ -172,7 +168,7 @@ void handlePotentiometerInput() {
   }
 }
 
-void sendTelemetry100ms() {
+void sendControlTelemetry() {
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
@@ -193,10 +189,10 @@ void sendTelemetry100ms() {
   snprintf(
     payload,
     sizeof(payload),
-    "{\"source\":\"esp32\",\"laser_active\":%s,\"intensity\":%d,\"depth_mm\":%.1f,\"mode\":\"%s\"}",
+    "{\"source\":\"esp32\",\"laser_active\":%s,\"intensity\":%d,\"pwm_duty\":%u,\"mode\":\"%s\"}",
     laserActive ? "true" : "false",
     currentIntensity,
-    computePenetrationMm(currentIntensity),
+    static_cast<unsigned int>(currentPwmDuty),
     MODES[modeIndex]
   );
 
@@ -210,7 +206,7 @@ void sendTelemetry100ms() {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== VEINOPTIX CLINICAL OS v4.2 - ESP32 Controller (VenoTech) ===");
+  Serial.println("\n=== VeinOptix NIR-630nm ESP32 Controller ===");
 
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   analogReadResolution(12);
@@ -243,7 +239,7 @@ void loop() {
   unsigned long now = millis();
   if ((now - lastControlPostMs) >= CONTROL_POST_INTERVAL_MS) {
     lastControlPostMs = now;
-    sendTelemetry100ms();
+    sendControlTelemetry();
   }
 
   delay(5);

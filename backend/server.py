@@ -36,13 +36,10 @@ _last_esp32_seen: float | None = None
 _device_state: dict[str, Any] = {
     "laser_active": True,
     "intensity": 72,
+    "pwm_duty": 184,
     "depth_mm": 6.5,
-    "mode": "clinical_green",
-    "heart_rate": 74,
-    "spo2": 98,
-    "voltage": 4.20,
+    "mode": "raw_nir",
     "current_ma": 340,
-    "led_temp_c": 36.8,
 }
 
 
@@ -65,7 +62,7 @@ def _coerce_bool(value: Any) -> bool:
 
 
 def _recalculate_telemetry(state: dict[str, Any]) -> None:
-    """Compute optical penetration depth (1.2-8.5 mm), LED current, and LED temperature."""
+    """Compute optical penetration depth (1.2-8.5 mm), LED PWM duty, and drive current."""
     intensity = int(_clamp(round(float(state["intensity"])), 0, 100))
     state["intensity"] = intensity
 
@@ -76,17 +73,12 @@ def _recalculate_telemetry(state: dict[str, Any]) -> None:
     )
 
     if state["laser_active"]:
-        current_ma = int(round(ratio * MAX_LED_CURRENT_MA))
+        state["current_ma"] = int(round(ratio * MAX_LED_CURRENT_MA))
+        if "pwm_override" not in state:
+            state["pwm_duty"] = int(round(ratio * 255))
     else:
-        current_ma = 0
-    state["current_ma"] = current_ma
-
-    # ZK-SJVA-4X Buck-Boost load voltage sag & 630nm LED optical thermal model
-    if "voltage_override" not in state:
-        state["voltage"] = round(4.25 - (current_ma / 1000.0) * 0.15, 2)
-
-    # 34.4 C ambient/standby -> 36.8 C at 340 mA -> ~37.7 C at 472 mA
-    state["led_temp_c"] = round(34.4 + (current_ma / MAX_LED_CURRENT_MA) * 3.33, 1)
+        state["current_ma"] = 0
+        state["pwm_duty"] = 0
 
 
 def _is_esp32_request(payload: dict[str, Any] | None = None) -> bool:
@@ -115,9 +107,9 @@ def _build_state_response() -> dict[str, Any]:
     return {
         "laser_active": bool(_device_state["laser_active"]),
         "intensity": int(_device_state["intensity"]),
+        "pwm_duty": int(_device_state["pwm_duty"]),
         "depth_mm": float(_device_state["depth_mm"]),
         "mode": str(_device_state["mode"]),
-        "scan_pos": int(round(vision_data["scan_y"])),
         "scan_x": vision_data["scan_x"],
         "scan_y": vision_data["scan_y"],
         "dx": vision_data["dx"],
@@ -129,11 +121,7 @@ def _build_state_response() -> dict[str, Any]:
         "camera_online": vision_data["camera_online"],
         "gyro_online": vision_data["gyro_online"],
         "vein_confidence": vision_data["vein_confidence"],
-        "heart_rate": int(_device_state["heart_rate"]),
-        "spo2": int(_device_state["spo2"]),
-        "voltage": round(float(_device_state["voltage"]), 2),
         "current_ma": int(_device_state["current_ma"]),
-        "led_temp_c": float(_device_state["led_temp_c"]),
         "esp32_online": esp32_online,
     }
 
@@ -186,6 +174,14 @@ def update_control():
                 _device_state["intensity"] = int(
                     _clamp(round(float(payload["intensity"])), 0, 100)
                 )
+                _device_state.pop("pwm_override", None)
+
+            if "pwm_duty" in payload:
+                pwm_val = int(_clamp(round(float(payload["pwm_duty"])), 0, 255))
+                _device_state["pwm_duty"] = pwm_val
+                _device_state["pwm_override"] = True
+                if "intensity" not in payload and _device_state["laser_active"]:
+                    _device_state["intensity"] = int(round((pwm_val / 255.0) * 100.0))
 
             if "mode" in payload:
                 mode_val = str(payload["mode"]).strip()
@@ -193,18 +189,12 @@ def update_control():
                     return jsonify({"error": "mode must be a non-empty string"}), 400
                 _device_state["mode"] = mode_val
 
-            if "heart_rate" in payload:
-                _device_state["heart_rate"] = int(
-                    _clamp(round(float(payload["heart_rate"])), 30, 220)
-                )
-
-            if "voltage" in payload:
-                _device_state["voltage"] = round(
-                    _clamp(float(payload["voltage"]), 0.0, 6.0), 2
-                )
-                _device_state["voltage_override"] = True
-            elif "intensity" in payload or "laser_active" in payload:
-                _device_state.pop("voltage_override", None)
+            # Allow ESP32 hardware coordinates if supplied, never web/mouse
+            if is_esp32 and ("scan_x" in payload or "scan_y" in payload):
+                cur = vision_engine.get_telemetry()
+                sx = float(payload.get("scan_x", cur["scan_x"]))
+                sy = float(payload.get("scan_y", cur["scan_y"]))
+                vision_engine.set_external_position(sx, sy, tracking_mode="esp32")
 
         except (TypeError, ValueError) as exc:
             return jsonify({"error": f"Invalid control value: {exc}"}), 400
@@ -215,7 +205,7 @@ def update_control():
 
 @app.post("/api/sensor")
 def update_gyro_sensor():
-    """Accept 2D scan coordinates from mounted smartphone DeviceOrientation gyroscope."""
+    """Accept 25 Hz 2D scan coordinates from mounted smartphone DeviceOrientation gyroscope."""
     payload = request.get_json(silent=True)
     if payload is None or not isinstance(payload, dict):
         return jsonify({"error": "JSON object payload required"}), 400
