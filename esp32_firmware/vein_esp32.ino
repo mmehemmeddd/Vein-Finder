@@ -47,7 +47,7 @@ constexpr unsigned long WIFI_RETRY_INTERVAL_MS   = 5000;
 // 2 Optical Display Modes
 const char* MODES[] = {
   "raw_nir",
-  "green_projection"
+  "clinical_green"
 };
 constexpr uint8_t MODE_COUNT = sizeof(MODES) / sizeof(MODES[0]);
 

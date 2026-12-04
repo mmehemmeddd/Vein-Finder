@@ -3,17 +3,175 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NIR-630nm</title>
+  <title>VeinOptix Pro • 630nm NIR Optical Vein Visualization System</title>
   <link
     rel="icon"
     type="image/svg+xml"
-    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23000000'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23ef4444'/%3E%3C/svg%3E"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23090d16'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%2310b981' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%23ef4444'/%3E%3C/svg%3E"
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
   />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <canvas id="nirFeed"></canvas>
-  <div id="nirTag" aria-hidden="true">NIR-630nm | GAIN: 72%</div>
+  <div class="app-shell">
+    <!-- Üst Başlıq (Navbar) -->
+    <header class="navbar">
+      <div class="nav-brand">
+        <div class="logo-mark" aria-hidden="true">
+          <span class="logo-ring"></span>
+          <span class="logo-dot"></span>
+        </div>
+        <div class="brand-copy">
+          <h1 class="brand-title">VEINOPTIX PRO</h1>
+          <p class="brand-subtitle">630nm NIR Subcutaneous Vein Visualization System</p>
+        </div>
+      </div>
+
+      <div class="nav-status">
+        <div class="status-badge is-waiting" id="navEspBadge">
+          <span class="status-dot" id="navEspDot"></span>
+          <span class="mono" id="navEspText">ESP32: GÖZLƏNİLİR</span>
+        </div>
+        <div class="ip-badge mono" id="navIpBadge">Wi-Fi IP: 127.0.0.1</div>
+      </div>
+    </header>
+
+    <!-- Əsas Bölmə: 72% Optik Skaner Ekranı + 28% İdarəetmə Paneli -->
+    <main class="dashboard-grid">
+      <!-- Sol Sütun (72%): Yalnız real optik NIR görüntüsü -->
+      <section class="scanner-column" aria-label="NIR Optical Scanner Feed">
+        <div class="scanner-frame" id="scannerFrame">
+          <span class="frame-corner corner-tl" aria-hidden="true"></span>
+          <span class="frame-corner corner-tr" aria-hidden="true"></span>
+          <span class="frame-corner corner-bl" aria-hidden="true"></span>
+          <span class="frame-corner corner-br" aria-hidden="true"></span>
+          <canvas id="nirCanvas" aria-label="630nm NIR Subcutaneous Vascular Image"></canvas>
+        </div>
+      </section>
+
+      <!-- Sağ Sütun (28%): Aparat və Optik İdarəetmə Paneli -->
+      <aside class="control-column" aria-label="Hardware Control and Telemetry">
+        <!-- 1. ESP32 Bağlantı Kartı -->
+        <section class="panel-card">
+          <div class="card-header">
+            <h2 class="card-title">ESP32 BAĞLANTI STATUSU</h2>
+            <span class="card-chip mono is-waiting" id="cardEspChip">GÖZLƏNİLİR</span>
+          </div>
+          <div class="info-list">
+            <div class="info-row">
+              <span class="info-label">Wi-Fi Şəbəkə Statusu</span>
+              <span class="info-value mono" id="wifiSignalText">STANDBY</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Server Ünvanı</span>
+              <span class="info-value mono" id="cardIpText">127.0.0.1:5000</span>
+            </div>
+            <div class="info-row">
+              <span class="info-label">Telefon Giroskopu</span>
+              <span class="info-value mono" id="gyroStatusText">MƏRKƏZ FOKUS</span>
+            </div>
+          </div>
+          <a class="sensor-link mono" href="/sensor" target="_blank" rel="noopener">
+            Telefon Sensorunu Aç (/sensor) &rarr;
+          </a>
+        </section>
+
+        <!-- 2. Optik Görünüş Rejimləri (2 düymə) -->
+        <section class="panel-card">
+          <div class="card-header">
+            <h2 class="card-title">OPTİK GÖRÜNÜŞ REJİMLƏRİ</h2>
+            <span class="card-chip mono">GPIO 26</span>
+          </div>
+          <div class="mode-group" role="radiogroup" aria-label="Optik Görünüş Rejimləri">
+            <button
+              type="button"
+              class="mode-btn is-selected"
+              data-mode="raw_nir"
+              aria-pressed="true"
+            >
+              <span class="mode-swatch swatch-nir" aria-hidden="true"></span>
+              <span class="mode-label">Raw NIR (Xam İnfraqırmızı)</span>
+            </button>
+            <button
+              type="button"
+              class="mode-btn"
+              data-mode="clinical_green"
+              aria-pressed="false"
+            >
+              <span class="mode-swatch swatch-green" aria-hidden="true"></span>
+              <span class="mode-label">Clinical Green (Yaşıl Proyeksiya)</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- 3. LED Gücü və Dərinlik Sürgüsü (10% - 100%) -->
+        <section class="panel-card">
+          <div class="card-header">
+            <h2 class="card-title">LED GÜCÜ VƏ DƏRİNLİK</h2>
+            <span class="card-chip mono" id="potValueChip">72%</span>
+          </div>
+          <input
+            type="range"
+            id="intensitySlider"
+            class="intensity-slider"
+            min="10"
+            max="100"
+            step="1"
+            value="72"
+            aria-label="LED Gücü və Nüfuzetmə Dərinliyi"
+          />
+          <div class="slider-bounds mono">
+            <span>10%</span>
+            <span>55%</span>
+            <span>100%</span>
+          </div>
+          <div class="depth-readout">
+            <span>Nüfuzetmə dərinliyi:</span>
+            <strong class="mono accent-emerald" id="depthValueLabel">6.5 mm</strong>
+          </div>
+        </section>
+
+        <!-- 4. Enerji və Optik Telemetriya -->
+        <section class="panel-card">
+          <div class="card-header">
+            <h2 class="card-title">ENERJİ VƏ OPTİK TELEMETRİYA</h2>
+            <span class="card-chip mono">BUCK-BOOST</span>
+          </div>
+          <div class="telemetry-grid">
+            <div class="tel-row">
+              <span class="tel-label">Dalğa Uzunluğu</span>
+              <span class="tel-val mono">630 nm</span>
+            </div>
+            <div class="tel-row">
+              <span class="tel-label">Buck-Boost Çıxışı</span>
+              <span class="tel-val mono" id="voltageReadout">4.20 V</span>
+            </div>
+            <div class="tel-row">
+              <span class="tel-label">LED Cərəyanı</span>
+              <span class="tel-val mono accent-emerald" id="currentReadout">340 mA</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. Əməliyyat Düymələri -->
+        <section class="action-buttons">
+          <button type="button" class="btn btn-power is-on" id="laserToggleBtn">
+            <span class="power-dot" aria-hidden="true"></span>
+            <span id="laserToggleText">Skaneri Söndür</span>
+          </button>
+          <button type="button" class="btn btn-capture" id="captureBtn">
+            <span>Kadrı Yüklə (PNG)</span>
+          </button>
+        </section>
+      </aside>
+    </main>
+  </div>
+
   <script src="nir_optics.js" defer></script>
 </body>
 </html>

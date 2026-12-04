@@ -1,7 +1,7 @@
-# VeinOptix NIR-630nm — Raw Optical Subcutaneous Sensor Feed
+# VeinOptix Pro — 630nm NIR Subcutaneous Vein Visualization System
 
 > **Team:** VenoTech  
-> **Konsept:** Minimalist tam qara (`#000000`) `100vw x 100vh` optik NIR sensor görüntüsü (`<canvas id="nirFeed">`), telefon giroskopu (`/sensor`, 25 Hz) + `vision_engine.py` optik axın izləməsi və ESP32 Wi-Fi aparat nəzarəti.
+> **Arxitektura:** 2-Sütunlu Tibbi Web Dashboard (`#090d16` / `#111827` / `#10b981`) + Perlin/fBm Real NIR Optik Vizuallaşdırma + Telefon Giroskopu (`/sensor`) + ESP32 Wi-Fi Aparat İnteqrasiyası
 
 ---
 
@@ -10,14 +10,14 @@
 ```text
 veinoptix-sim-system/
 ├── backend/
-│   ├── server.py                  # Flask REST API (/api/state, /api/control, /sensor, /api/vision/*)
+│   ├── server.py                  # Flask REST API (5s ESP32 status, /api/state, /api/control, /sensor)
 │   ├── vision_engine.py           # Lucas-Kanade Optical Flow + 630nm Centroid + CLAHE/Frangi
 │   └── requirements.txt           # flask, flask-cors, opencv-python, numpy
 ├── frontend/
-│   ├── index.html                 # Tam ekran #000000 yalnız <canvas id="nirFeed"> + NIR-630nm | GAIN
-│   ├── style.css                  # Minimalist tam ekran stil
-│   ├── nir_optics.js              # Perlin/fBm damar şəbəkəsi, SSS bulanıqlığı, film grain, 2 rejim
-│   └── sensor.html                # Telefon giroskopu (25 Hz, yalnız "Mərkəzlə" düyməsi)
+│   ├── index.html                 # 72% Optik Pəncərə (<canvas id="nirCanvas">) + 28% İdarəetmə Paneli
+│   ├── style.css                  # Qaranlıq tibbi-texniki dizayn (#090d16, #111827, #10b981)
+│   ├── nir_optics.js              # Perlin/fBm real NIR görüntü mühərriki (nəbzsiz, mouse-suz)
+│   └── sensor.html                # Telefonun giroskop səhifəsi (25 Hz, "Mərkəzlə" düyməsi)
 ├── esp32_firmware/
 │   └── vein_esp32.ino             # ESP32 Wi-Fi firmware (GPIO 25/34/26)
 └── tests/
@@ -26,12 +26,15 @@ veinoptix-sim-system/
 
 ---
 
-## Rejimlər & Optik Mühərrik (`frontend/nir_optics.js`)
+## Əsas Xüsusiyyətlər
 
-- **Rejim 1 — `raw_nir` (Raw NIR Monochrome):** Tutqun ağ-boz dəri içində dərin kömür rəngli damar kölgələri, dəri qırışları, məsamələr, subsurface scattering və canlı CMOS sensor dənəvərliyi.
-- **Rejim 2 — `green_projection` (Green Vein Projection):** Tünd qara-yaşıl fonda fosforlu yaşıl dərialtı damar konturları.
-- **Nəbz animasiyası yoxdur:** Damarlar sabit subdermal kölgələr kimi görünür; skan zonası xaricində ekran tam `#000000` qaranlıqda qalır.
-- **Mouse-suz hərəkət:** Skan şüası yalnız `/sensor` (25 Hz telefon giroskopu), kamera optik izləməsi və ya ESP32 koordinatları ilə hərəkət edir.
+- **Sol Sütun (72% — Real Optik Skaner Pəncərəsi):** Yalnız incə künc çərçivə işarələri olan `<canvas id="nirCanvas">`. Yumşaq kənarlı 1W LED işıq dairəsi, Perlin/fBm damar şaxələnməsi, `Subsurface Scattering`, dəri məsamələri, sensor dənəvərliyi (`film grain`), **sıfır nəbz animasiyası** və **sıfır mouse mövqe idarəsi**.
+- **Sağ Sütun (28% — Aparat İdarəetmə & Telemetriya Paneli):**
+  - *ESP32 Bağlantı Kartı:* Real vaxtda `ESP32: QOŞULUB` / `ESP32: GÖZLƏNİLİR` (5 saniyəlik taymer), Wi-Fi IP və `/sensor` keçidi.
+  - *2 Optik Görünüş Rejimi:* `Raw NIR (Xam İnfraqırmızı)` və `Clinical Green (Yaşıl Proyeksiya)`.
+  - *LED Gücü və Dərinlik Sürgüsü (10%–100%):* ESP32 potensiometri ilə sinxron, `Nüfuzetmə dərinliyi: X.X mm` (`1.2–8.5 mm`).
+  - *Enerji & Optik Telemetriya:* `Dalğa Uzunluğu: 630 nm`, `Buck-Boost Çıxışı: 4.20 V`, dinamik `LED Cərəyanı: XXX mA`.
+  - *Əməliyyat Düymələri:* `Skaneri Yandır / Söndür` və `Kadrı Yüklə (PNG)`.
 
 ---
 
@@ -42,18 +45,8 @@ pip install -r backend/requirements.txt
 python backend/server.py
 ```
 
-- **NIR Optik Ekran (`F11` Tam Ekran):** `http://127.0.0.1:5000`
-- **Telefon Giroskopu (`25 Hz`, yalnız `"Mərkəzlə"` düyməsi):** `http://<KOMPÜTERİN_IP_ÜNVANI>:5000/sensor`
-
----
-
-## ESP32 Aparat Bağlantısı (`esp32_firmware/vein_esp32.ino`)
-
-| Pin | Funksiya | İzah |
-| :--- | :--- | :--- |
-| **GPIO 25** | PWM Çıxışı | 1W 630nm Qırmızı LED MOSFET/tranzistor PWM gücü (`0–255`) |
-| **GPIO 34** | Potensiometr (ADC1) | Nüfuzetmə dərinliyi (`1.2mm – 8.5mm`) və `GAIN` (`0–100%`) |
-| **GPIO 26** | Düymə (`INPUT_PULLUP`) | Qısa basış: `raw_nir` ↔ `green_projection`; 2s basış: LED ON/OFF |
+- **Veb Dashboard:** `http://127.0.0.1:5000`
+- **Telefon Giroskopu:** `http://<KOMPÜTERİN_IP_ÜNVANI>:5000/sensor`
 
 ---
 

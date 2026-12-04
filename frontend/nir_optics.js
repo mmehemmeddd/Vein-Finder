@@ -1,24 +1,46 @@
 /**
- * VeinOptix NIR-630nm Raw Optical Sensor Imaging Engine
+ * VeinOptix Pro - 630nm NIR Subcutaneous Vein Visualization Engine
  *
- * - Zero UI clutter, zero pulse animation, zero mouse positioning
- * - Deterministic 2D Perlin/fBm fractal noise for natural tortuous vessels,
- *   dermal wrinkles, follicular pores, subsurface scattering & CMOS sensor grain
- * - Two optical modes:
- *     1) raw_nir          : Matte monochrome ash-gray tissue + deep charcoal veins
- *     2) green_projection : Dark black-green floor + phosphor green vein network
+ * - Real raw NIR optical image synthesis inside soft-edged 1W LED illumination circle
+ * - Deterministic Perlin/fBm fractal noise for natural tortuous vessels, dermal pores,
+ *   subsurface scattering blur & CMOS sensor film grain
+ * - Zero pulse animation (steady optical shadows), zero mouse movement on canvas
+ * - Full sync with ESP32 (/api/control) and Phone Gyroscope (/sensor)
  */
 (() => {
   "use strict";
 
   const API_STATE_URL = "/api/state";
+  const API_CONTROL_URL = "/api/control";
   const API_VEIN_MAP_URL = "/api/vision/vein_map";
-  const POLL_INTERVAL_MS = 40; // 25 Hz sync with /sensor gyro & ESP32
+  const POLL_INTERVAL_MS = 100;
 
-  const canvas = document.getElementById("nirFeed");
+  // DOM Elements
+  const canvas = document.getElementById("nirCanvas");
   const ctx = canvas.getContext("2d");
-  const nirTag = document.getElementById("nirTag");
 
+  const navEspBadge = document.getElementById("navEspBadge");
+  const navEspText = document.getElementById("navEspText");
+  const navIpBadge = document.getElementById("navIpBadge");
+
+  const cardEspChip = document.getElementById("cardEspChip");
+  const wifiSignalText = document.getElementById("wifiSignalText");
+  const cardIpText = document.getElementById("cardIpText");
+  const gyroStatusText = document.getElementById("gyroStatusText");
+
+  const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
+  const intensitySlider = document.getElementById("intensitySlider");
+  const potValueChip = document.getElementById("potValueChip");
+  const depthValueLabel = document.getElementById("depthValueLabel");
+
+  const voltageReadout = document.getElementById("voltageReadout");
+  const currentReadout = document.getElementById("currentReadout");
+
+  const laserToggleBtn = document.getElementById("laserToggleBtn");
+  const laserToggleText = document.getElementById("laserToggleText");
+  const captureBtn = document.getElementById("captureBtn");
+
+  // Authoritative State
   const state = {
     laser_active: true,
     intensity: 72,
@@ -27,8 +49,15 @@
     scan_x: 50.0,
     scan_y: 50.0,
     camera_online: false,
+    gyro_online: false,
+    voltage: 4.2,
+    current_ma: 340,
+    esp32_online: false,
+    server_ip: "127.0.0.1",
   };
 
+  let draggingIntensity = false;
+  let pendingControlTimer = null;
   let smoothBeamX = 0.5;
   let smoothBeamY = 0.5;
   let lastVeinMapFetchMs = 0;
@@ -42,7 +71,7 @@
   const coneCanvas = document.createElement("canvas");
   const coneCtx = coneCanvas.getContext("2d");
 
-  // Offscreen dermal tissue tile & live sensor noise grain tile
+  // Offscreen dermal tissue tile & CMOS sensor noise grain tile
   const dermisTile = document.createElement("canvas");
   dermisTile.width = 512;
   dermisTile.height = 512;
@@ -117,6 +146,15 @@
     return sum / norm;
   }
 
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function smoothstep(edge0, edge1, x) {
+    const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+
   function buildDermalTextureTile(tile) {
     const tctx = tile.getContext("2d");
     const w = tile.width;
@@ -124,17 +162,14 @@
     const img = tctx.createImageData(w, h);
     const data = img.data;
 
-    // 1. Continuous fBm dermal tone variation + fine epidermal pore micro-relief
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
-        // Periodic blending for seamless tiling
         const nx = x / w;
         const ny = y / h;
         const n1 = fbm2D(nx * 14 + 3.1, ny * 14 + 7.4, 4);
         const n2 = fbm2D(nx * 46 + 11.7, ny * 46 + 2.9, 3);
         const ridge = Math.abs(perlin2D(nx * 28 + 1.2, ny * 10 + 5.8));
 
-        // Combine subtle tissue mottling, fine Langer wrinkle creases, and micro-grain
         const shade = clamp(128 + n1 * 26 + n2 * 18 - (1.0 - ridge) * 10, 75, 175);
         const idx = (y * w + x) * 4;
         data[idx] = shade;
@@ -145,7 +180,6 @@
     }
     tctx.putImageData(img, 0, 0);
 
-    // 2. Organic skin wrinkles & micro-pores
     let s = 918273;
     const rand = () => {
       s = (s * 1664525 + 1013904223) >>> 0;
@@ -178,9 +212,7 @@
 
   function buildSensorGrainTile(tile) {
     const tctx = tile.getContext("2d");
-    const w = tile.width;
-    const h = tile.height;
-    const img = tctx.createImageData(w, h);
+    const img = tctx.createImageData(tile.width, tile.height);
     const data = img.data;
     let s = 314159;
     for (let i = 0; i < data.length; i += 4) {
@@ -189,22 +221,13 @@
       data[i] = v;
       data[i + 1] = v;
       data[i + 2] = v;
-      data[i + 3] = 26;
+      data[i + 3] = 24;
     }
     tctx.putImageData(img, 0, 0);
   }
 
   buildDermalTextureTile(dermisTile);
   buildSensorGrainTile(grainTile);
-
-  function clamp(v, lo, hi) {
-    return Math.max(lo, Math.min(hi, v));
-  }
-
-  function smoothstep(edge0, edge1, x) {
-    const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
-    return t * t * (3 - 2 * t);
-  }
 
   function cubicPt(p0, p1, p2, p3, t) {
     const mt = 1 - t;
@@ -216,10 +239,6 @@
     };
   }
 
-  /**
-   * Builds a fractal-noise-perturbed organic vessel with natural tapering caliber
-   * from rootRadiusMm to tipRadiusMm.
-   */
   function createOrganicVessel({
     depthMm,
     rootRadiusMm,
@@ -241,7 +260,6 @@
     const total = rawPts.length;
     const points = rawPts.map((pt, idx) => {
       const t = idx / Math.max(1, total - 1);
-      // Taper endpoints slightly less perturbed so anatomical junctions stay connected
       const env = Math.sin(t * Math.PI);
       const nU = fbm2D(pt.v * 7.5 + noiseSeed, pt.u * 4.5 + 1.3, 4);
       const nV = fbm2D(pt.u * 6.5 + 4.2, pt.v * 7.0 + noiseSeed, 3);
@@ -258,99 +276,101 @@
     return { depthMm, points };
   }
 
-  /**
-   * Generates a complete hierarchical subcutaneous vascular tree spanning
-   * shallow magistral veins (1.5-3.5mm) down to deep micro-capillaries (4.0-8.3mm).
-   */
   function buildFractalVascularNetwork() {
     const list = [];
 
-    // 1. Primary Magistral Veins
+    // Primary Magistral Veins + Central Forearm Bifurcation Junction (around v=0.45..0.55)
     list.push(
       createOrganicVessel({
         depthMm: 2.0,
-        rootRadiusMm: 2.1,
+        rootRadiusMm: 2.05,
         tipRadiusMm: 1.75,
         noiseSeed: 1.4,
         wobble: 0.045,
         segments: [
-          [{ u: -0.45, v: 0.96 }, { u: -0.49, v: 0.78 }, { u: -0.46, v: 0.62 }, { u: -0.42, v: 0.47 }],
-          [{ u: -0.42, v: 0.47 }, { u: -0.39, v: 0.33 }, { u: -0.44, v: 0.20 }, { u: -0.48, v: 0.04 }],
+          [{ u: -0.45, v: 0.96 }, { u: -0.48, v: 0.78 }, { u: -0.43, v: 0.60 }, { u: -0.37, v: 0.46 }],
+          [{ u: -0.37, v: 0.46 }, { u: -0.35, v: 0.33 }, { u: -0.42, v: 0.20 }, { u: -0.47, v: 0.04 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 2.8,
+        depthMm: 2.7,
         rootRadiusMm: 1.95,
         tipRadiusMm: 1.65,
         noiseSeed: 3.9,
         wobble: 0.045,
         segments: [
-          [{ u: 0.43, v: 0.96 }, { u: 0.47, v: 0.76 }, { u: 0.43, v: 0.58 }, { u: 0.40, v: 0.42 }],
-          [{ u: 0.40, v: 0.42 }, { u: 0.37, v: 0.28 }, { u: 0.43, v: 0.16 }, { u: 0.46, v: 0.04 }],
+          [{ u: 0.43, v: 0.96 }, { u: 0.46, v: 0.76 }, { u: 0.40, v: 0.58 }, { u: 0.36, v: 0.44 }],
+          [{ u: 0.36, v: 0.44 }, { u: 0.34, v: 0.30 }, { u: 0.41, v: 0.17 }, { u: 0.46, v: 0.04 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 1.7,
-        rootRadiusMm: 2.3,
-        tipRadiusMm: 2.0,
+        depthMm: 1.8,
+        rootRadiusMm: 2.25,
+        tipRadiusMm: 1.95,
         noiseSeed: 6.2,
         wobble: 0.036,
         segments: [
-          [{ u: -0.44, v: 0.26 }, { u: -0.20, v: 0.22 }, { u: 0.14, v: 0.16 }, { u: 0.42, v: 0.13 }],
+          [{ u: -0.42, v: 0.27 }, { u: -0.18, v: 0.23 }, { u: 0.14, v: 0.17 }, { u: 0.41, v: 0.14 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 3.2,
-        rootRadiusMm: 1.65,
-        tipRadiusMm: 1.35,
+        depthMm: 2.4,
+        rootRadiusMm: 1.85,
+        tipRadiusMm: 1.55,
         noiseSeed: 9.7,
-        wobble: 0.048,
+        wobble: 0.045,
         segments: [
-          [{ u: 0.02, v: 0.96 }, { u: -0.05, v: 0.79 }, { u: 0.05, v: 0.62 }, { u: -0.01, v: 0.46 }],
-          [{ u: -0.01, v: 0.46 }, { u: -0.06, v: 0.34 }, { u: -0.01, v: 0.23 }, { u: 0.09, v: 0.17 }],
+          [{ u: 0.02, v: 0.96 }, { u: -0.05, v: 0.78 }, { u: 0.04, v: 0.60 }, { u: -0.01, v: 0.47 }],
+          [{ u: -0.01, v: 0.47 }, { u: -0.05, v: 0.35 }, { u: -0.01, v: 0.24 }, { u: 0.09, v: 0.18 }],
         ],
       })
     );
 
-    // 2. Secondary Tributaries & Mid-Depth Communicating Veins
+    // Central Forearm Communicating Junction + Mid/Deep Tributaries
     list.push(
       createOrganicVessel({
-        depthMm: 4.1,
-        rootRadiusMm: 1.35,
-        tipRadiusMm: 0.85,
+        depthMm: 3.3,
+        rootRadiusMm: 1.45,
+        tipRadiusMm: 0.95,
         noiseSeed: 12.1,
         segments: [
-          [{ u: -0.24, v: 0.92 }, { u: -0.28, v: 0.72 }, { u: -0.21, v: 0.54 }, { u: -0.29, v: 0.36 }],
-          [{ u: -0.29, v: 0.36 }, { u: -0.35, v: 0.27 }, { u: -0.40, v: 0.23 }, { u: -0.45, v: 0.19 }],
+          [{ u: -0.01, v: 0.47 }, { u: -0.14, v: 0.44 }, { u: -0.26, v: 0.46 }, { u: -0.37, v: 0.46 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 3.7,
+        depthMm: 3.6,
         rootRadiusMm: 1.4,
         tipRadiusMm: 0.95,
         noiseSeed: 15.8,
         segments: [
-          [{ u: -0.01, v: 0.46 }, { u: 0.13, v: 0.39 }, { u: 0.26, v: 0.33 }, { u: 0.40, v: 0.28 }],
+          [{ u: -0.01, v: 0.47 }, { u: 0.13, v: 0.43 }, { u: 0.24, v: 0.45 }, { u: 0.36, v: 0.44 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 5.5,
+        depthMm: 4.4,
+        rootRadiusMm: 1.25,
+        tipRadiusMm: 0.80,
+        noiseSeed: 17.4,
+        segments: [
+          [{ u: -0.22, v: 0.88 }, { u: -0.26, v: 0.70 }, { u: -0.18, v: 0.54 }, { u: -0.26, v: 0.36 }],
+        ],
+      }),
+      createOrganicVessel({
+        depthMm: 5.4,
         rootRadiusMm: 1.2,
         tipRadiusMm: 0.72,
         noiseSeed: 19.3,
         segments: [
-          [{ u: -0.31, v: 0.94 }, { u: -0.18, v: 0.76 }, { u: -0.27, v: 0.52 }, { u: -0.15, v: 0.28 }],
-          [{ u: -0.15, v: 0.28 }, { u: -0.10, v: 0.16 }, { u: -0.18, v: 0.10 }, { u: -0.26, v: 0.05 }],
+          [{ u: -0.29, v: 0.92 }, { u: -0.16, v: 0.72 }, { u: -0.22, v: 0.50 }, { u: -0.12, v: 0.28 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 6.4,
+        depthMm: 6.3,
         rootRadiusMm: 1.15,
         tipRadiusMm: 0.68,
         noiseSeed: 22.7,
         segments: [
-          [{ u: 0.28, v: 0.93 }, { u: 0.20, v: 0.72 }, { u: 0.30, v: 0.52 }, { u: 0.20, v: 0.32 }],
-          [{ u: 0.20, v: 0.32 }, { u: 0.16, v: 0.20 }, { u: 0.26, v: 0.12 }, { u: 0.34, v: 0.05 }],
+          [{ u: 0.26, v: 0.91 }, { u: 0.18, v: 0.70 }, { u: 0.26, v: 0.50 }, { u: 0.18, v: 0.30 }],
         ],
       }),
       createOrganicVessel({
@@ -359,27 +379,25 @@
         tipRadiusMm: 0.60,
         noiseSeed: 27.1,
         segments: [
-          [{ u: 0.06, v: 0.88 }, { u: 0.15, v: 0.68 }, { u: -0.08, v: 0.46 }, { u: 0.04, v: 0.22 }],
+          [{ u: 0.06, v: 0.86 }, { u: 0.13, v: 0.64 }, { u: -0.08, v: 0.46 }, { u: 0.04, v: 0.24 }],
         ],
       })
     );
 
-    // 3. Fractal Fine Branching Venules & Deep Micro-Capillaries
+    // Fine Branching Capillaries & Deep Venules (progressively revealed with Gain)
     const capillarySpecs = [
-      { d: 2.3, r0: 0.85, r1: 0.42, p: [{ u: -0.43, v: 0.68 }, { u: -0.32, v: 0.64 }, { u: -0.22, v: 0.60 }, { u: -0.11, v: 0.54 }] },
-      { d: 2.7, r0: 0.82, r1: 0.40, p: [{ u: 0.42, v: 0.71 }, { u: 0.30, v: 0.67 }, { u: 0.20, v: 0.62 }, { u: 0.08, v: 0.58 }] },
-      { d: 3.3, r0: 0.88, r1: 0.44, p: [{ u: -0.41, v: 0.39 }, { u: -0.29, v: 0.43 }, { u: -0.16, v: 0.38 }, { u: -0.05, v: 0.41 }] },
-      { d: 4.3, r0: 0.78, r1: 0.38, p: [{ u: 0.01, v: 0.78 }, { u: 0.14, v: 0.74 }, { u: 0.24, v: 0.80 }, { u: 0.35, v: 0.75 }] },
-      { d: 4.9, r0: 0.80, r1: 0.38, p: [{ u: -0.03, v: 0.62 }, { u: -0.16, v: 0.58 }, { u: -0.26, v: 0.65 }, { u: -0.36, v: 0.61 }] },
-      { d: 5.3, r0: 0.72, r1: 0.36, p: [{ u: 0.41, v: 0.52 }, { u: 0.28, v: 0.49 }, { u: 0.19, v: 0.53 }, { u: 0.10, v: 0.46 }] },
-      { d: 5.9, r0: 0.76, r1: 0.36, p: [{ u: -0.27, v: 0.86 }, { u: -0.14, v: 0.83 }, { u: -0.04, v: 0.87 }, { u: 0.07, v: 0.82 }] },
-      { d: 6.6, r0: 0.72, r1: 0.35, p: [{ u: -0.36, v: 0.21 }, { u: -0.25, v: 0.15 }, { u: -0.12, v: 0.13 }, { u: -0.02, v: 0.08 }] },
-      { d: 7.1, r0: 0.68, r1: 0.35, p: [{ u: 0.19, v: 0.26 }, { u: 0.28, v: 0.21 }, { u: 0.36, v: 0.24 }, { u: 0.43, v: 0.19 }] },
-      { d: 7.8, r0: 0.66, r1: 0.34, p: [{ u: -0.18, v: 0.44 }, { u: -0.09, v: 0.39 }, { u: 0.06, v: 0.36 }, { u: 0.19, v: 0.33 }] },
-      { d: 5.1, r0: 0.74, r1: 0.36, p: [{ u: -0.47, v: 0.86 }, { u: -0.37, v: 0.84 }, { u: -0.30, v: 0.88 }, { u: -0.21, v: 0.84 }] },
-      { d: 6.2, r0: 0.70, r1: 0.35, p: [{ u: 0.24, v: 0.15 }, { u: 0.15, v: 0.11 }, { u: 0.05, v: 0.12 }, { u: -0.05, v: 0.07 }] },
-      { d: 7.9, r0: 0.64, r1: 0.34, p: [{ u: -0.34, v: 0.74 }, { u: -0.23, v: 0.70 }, { u: -0.13, v: 0.75 }, { u: -0.03, v: 0.70 }] },
-      { d: 8.2, r0: 0.62, r1: 0.34, p: [{ u: 0.04, v: 0.56 }, { u: 0.16, v: 0.54 }, { u: 0.25, v: 0.59 }, { u: 0.36, v: 0.55 }] },
+      { d: 2.3, r0: 0.85, r1: 0.42, p: [{ u: -0.40, v: 0.64 }, { u: -0.28, v: 0.60 }, { u: -0.18, v: 0.56 }, { u: -0.08, v: 0.52 }] },
+      { d: 2.8, r0: 0.82, r1: 0.40, p: [{ u: 0.40, v: 0.66 }, { u: 0.28, v: 0.62 }, { u: 0.18, v: 0.58 }, { u: 0.06, v: 0.54 }] },
+      { d: 3.4, r0: 0.86, r1: 0.44, p: [{ u: -0.36, v: 0.38 }, { u: -0.24, v: 0.41 }, { u: -0.14, v: 0.37 }, { u: -0.03, v: 0.40 }] },
+      { d: 4.3, r0: 0.78, r1: 0.38, p: [{ u: 0.01, v: 0.75 }, { u: 0.14, v: 0.71 }, { u: 0.24, v: 0.77 }, { u: 0.34, v: 0.72 }] },
+      { d: 4.9, r0: 0.80, r1: 0.38, p: [{ u: -0.03, v: 0.59 }, { u: -0.14, v: 0.55 }, { u: -0.24, v: 0.61 }, { u: -0.34, v: 0.57 }] },
+      { d: 5.3, r0: 0.72, r1: 0.36, p: [{ u: 0.38, v: 0.51 }, { u: 0.26, v: 0.48 }, { u: 0.17, v: 0.52 }, { u: 0.09, v: 0.46 }] },
+      { d: 5.9, r0: 0.76, r1: 0.36, p: [{ u: -0.25, v: 0.84 }, { u: -0.12, v: 0.81 }, { u: -0.03, v: 0.85 }, { u: 0.07, v: 0.80 }] },
+      { d: 6.6, r0: 0.72, r1: 0.35, p: [{ u: -0.34, v: 0.21 }, { u: -0.23, v: 0.15 }, { u: -0.11, v: 0.13 }, { u: -0.02, v: 0.08 }] },
+      { d: 7.1, r0: 0.68, r1: 0.35, p: [{ u: 0.17, v: 0.28 }, { u: 0.26, v: 0.23 }, { u: 0.34, v: 0.26 }, { u: 0.41, v: 0.21 }] },
+      { d: 7.8, r0: 0.66, r1: 0.34, p: [{ u: -0.16, v: 0.45 }, { u: -0.07, v: 0.41 }, { u: 0.06, v: 0.38 }, { u: 0.18, v: 0.35 }] },
+      { d: 7.9, r0: 0.64, r1: 0.34, p: [{ u: -0.32, v: 0.72 }, { u: -0.21, v: 0.68 }, { u: -0.11, v: 0.73 }, { u: -0.02, v: 0.68 }] },
+      { d: 8.2, r0: 0.62, r1: 0.34, p: [{ u: 0.04, v: 0.55 }, { u: 0.15, v: 0.53 }, { u: 0.23, v: 0.57 }, { u: 0.34, v: 0.54 }] },
     ];
 
     capillarySpecs.forEach((spec, idx) => {
@@ -410,10 +428,10 @@
 
   function getForearmGeometry(w, h) {
     const centerX = w * 0.5;
-    const topY = h * 0.03;
-    const bottomY = h * 0.97;
+    const topY = h * 0.04;
+    const bottomY = h * 0.96;
     const armLen = bottomY - topY;
-    const maxHalfW = Math.min(w * 0.32, armLen * 0.42);
+    const maxHalfW = Math.min(w * 0.34, armLen * 0.42);
 
     const toPixel = (u, v) => {
       const halfW = maxHalfW * forearmHalfWidthAt(v);
@@ -450,20 +468,17 @@
     targetCtx.closePath();
   }
 
-  /**
-   * Draws a tapered organic vessel ribbon without uniform artificial vector edges.
-   */
-  function drawTaperedVessel(targetCtx, geom, vessel, widthScale, colorFn) {
+  function drawTaperedVessel(targetCtx, geom, vessel, widthScale, strokeColor) {
     const pts = vessel.points;
     if (pts.length < 2) return;
     targetCtx.lineCap = "round";
     targetCtx.lineJoin = "round";
+    targetCtx.strokeStyle = strokeColor;
 
     for (let i = 0; i < pts.length - 1; i++) {
       const pA = geom.toPixel(pts[i].u, pts[i].v);
       const pB = geom.toPixel(pts[i + 1].u, pts[i + 1].v);
       const avgRadMm = (pts[i].radiusMm + pts[i + 1].radiusMm) * 0.5;
-      targetCtx.strokeStyle = colorFn(i / (pts.length - 1));
       targetCtx.lineWidth = Math.max(0.7, avgRadMm * 2.15 * widthScale);
       targetCtx.beginPath();
       targetCtx.moveTo(pA.x, pA.y);
@@ -473,14 +488,14 @@
   }
 
   function normalizeMode(rawMode) {
-    if (rawMode === "green_projection" || rawMode === "clinical_green") {
-      return "green_projection";
+    if (rawMode === "clinical_green" || rawMode === "green_projection") {
+      return "clinical_green";
     }
     return "raw_nir";
   }
 
-  function renderOpticalSensorFeed(w, h, dpr, nowMs) {
-    // Pure black background (#000000) outside illuminated optical cone
+  function renderOpticalFeed(w, h, dpr, nowMs) {
+    // Deep dark optical chamber outside illuminated circle
     ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, w, h);
 
@@ -489,10 +504,14 @@
     }
 
     const geom = getForearmGeometry(w, h);
-    const xNorm = clamp(state.scan_x / 100, 0, 1);
-    const yNorm = clamp(state.scan_y / 100, 0, 1);
+    // When phone gyro is not active, keep beam focused on central vascular junction (50, 50)
+    const activeX = state.gyro_online || state.camera_online ? state.scan_x : 50.0;
+    const activeY = state.gyro_online || state.camera_online ? state.scan_y : 50.0;
 
-    const targetXNorm = (geom.centerX + (xNorm - 0.5) * geom.maxHalfW * 1.55) / Math.max(1, w);
+    const xNorm = clamp(activeX / 100, 0, 1);
+    const yNorm = clamp(activeY / 100, 0, 1);
+
+    const targetXNorm = (geom.centerX + (xNorm - 0.5) * geom.maxHalfW * 1.5) / Math.max(1, w);
     const targetYNorm = (geom.topY + (0.08 + yNorm * 0.84) * geom.armLen) / Math.max(1, h);
 
     smoothBeamX += (targetXNorm - smoothBeamX) * 0.28;
@@ -505,8 +524,9 @@
     const activeDepthMm = clamp(state.depth_mm || 1.2 + intensityNorm * 7.3, 1.2, 8.5);
     const mode = normalizeMode(state.mode);
 
-    const coneRx = Math.max(145, Math.min(geom.maxHalfW * 1.38, geom.armLen * 0.30)) * (0.86 + intensityNorm * 0.20);
-    const coneRy = coneRx * 0.88;
+    const coneRadius =
+      Math.max(148, Math.min(geom.maxHalfW * 1.42, geom.armLen * 0.31)) *
+      (0.86 + intensityNorm * 0.18);
 
     const pixW = canvas.width;
     const pixH = canvas.height;
@@ -520,19 +540,16 @@
       liveVeinMapImg.src = `${API_VEIN_MAP_URL}?t=${Date.now()}`;
     }
 
-    // Draw full optical image inside offscreen cone buffer
     coneCtx.save();
     coneCtx.setTransform(1, 0, 0, 1, 0, 0);
     coneCtx.clearRect(0, 0, pixW, pixH);
     coneCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Clip to anatomical forearm boundary (outside arm stays #000000 darkness)
     traceForearmPath(coneCtx, geom);
     coneCtx.clip();
 
-    // 1) Tissue Base per Optical Mode
+    // 1) Skin / Optical Base inside LED Circle
     if (mode === "raw_nir") {
-      // Matte ash-gray NIR monochrome tissue with subtle 3D curvature
       const tissueCyl = coneCtx.createLinearGradient(
         geom.centerX - geom.maxHalfW,
         0,
@@ -550,25 +567,15 @@
       tissueCyl.addColorStop(1.0, `rgb(${cEdge - 6}, ${cEdge - 4}, ${cEdge - 2})`);
       coneCtx.fillStyle = tissueCyl;
       coneCtx.fillRect(0, 0, w, h);
-
-      // Subtle cubital and distal anatomical skin creases
-      const creaseY = geom.topY + geom.armLen * 0.13;
-      coneCtx.strokeStyle = "rgba(38, 40, 44, 0.24)";
-      coneCtx.lineWidth = 1.6;
-      coneCtx.beginPath();
-      coneCtx.moveTo(geom.centerX - geom.maxHalfW * 0.72, creaseY - 5);
-      coneCtx.quadraticCurveTo(geom.centerX, creaseY + 12, geom.centerX + geom.maxHalfW * 0.72, creaseY - 4);
-      coneCtx.stroke();
     } else {
-      // Green Vein Projection: deep black-green optical field
-      const greenBg = coneCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, coneRx);
-      greenBg.addColorStop(0, `rgba(4, 28, 16, ${(0.85 + intensityNorm * 0.14).toFixed(3)})`);
+      const greenBg = coneCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, coneRadius);
+      greenBg.addColorStop(0, `rgba(4, 28, 16, ${(0.84 + intensityNorm * 0.14).toFixed(3)})`);
       greenBg.addColorStop(1, "rgba(1, 8, 5, 0.96)");
       coneCtx.fillStyle = greenBg;
       coneCtx.fillRect(0, 0, w, h);
     }
 
-    // 2) Subsurface Scattering Veins (Deepest -> Superficial, Static Shadows, NO Pulse!)
+    // 2) Steady Subdermal Vessels (Subsurface Scattering, NO Pulse Animation)
     const sorted = [...vessels].sort((a, b) => b.depthMm - a.depthMm);
     const gainOpacity = 0.34 + intensityNorm * 0.66;
 
@@ -587,130 +594,202 @@
       coneCtx.filter = `blur(${depthBlur.toFixed(1)}px)`;
 
       if (mode === "raw_nir") {
-        // Soft wide subsurface hemoglobin absorption scatter halo
         drawTaperedVessel(
           coneCtx,
           geom,
           vessel,
           1.45,
-          () => `rgba(38, 42, 46, ${(alpha * 0.36).toFixed(3)})`
+          `rgba(38, 42, 46, ${(alpha * 0.36).toFixed(3)})`
         );
-        // Deep charcoal vein shadow
         drawTaperedVessel(
           coneCtx,
           geom,
           vessel,
           0.95,
-          () => `rgba(18, 20, 23, ${(alpha * 0.88).toFixed(3)})`
+          `rgba(18, 20, 23, ${(alpha * 0.88).toFixed(3)})`
         );
       } else {
-        // Phosphor green subcutaneous vein contours
         drawTaperedVessel(
           coneCtx,
           geom,
           vessel,
           1.45,
-          () => `rgba(16, 185, 129, ${(alpha * 0.34).toFixed(3)})`
+          `rgba(16, 185, 129, ${(alpha * 0.34).toFixed(3)})`
         );
         drawTaperedVessel(
           coneCtx,
           geom,
           vessel,
           0.88,
-          () => `rgba(52, 211, 153, ${(alpha * 0.92).toFixed(3)})`
+          `rgba(52, 211, 153, ${(alpha * 0.92).toFixed(3)})`
         );
       }
       coneCtx.restore();
     }
 
-    // 3) Live Camera CLAHE + Frangi / Top-Hat shadow overlay if physical camera is active
+    // 3) Live Camera CLAHE + Frangi / Top-Hat overlay if physical cam connected
     if (state.camera_online && liveVeinMapReady) {
       coneCtx.save();
       coneCtx.globalAlpha = 0.42;
       coneCtx.globalCompositeOperation = mode === "raw_nir" ? "multiply" : "screen";
       coneCtx.drawImage(
         liveVeinMapImg,
-        beamX - coneRx * 0.85,
-        beamY - coneRy * 0.85,
-        coneRx * 1.7,
-        coneRy * 1.7
+        beamX - coneRadius * 0.85,
+        beamY - coneRadius * 0.85,
+        coneRadius * 1.7,
+        coneRadius * 1.7
       );
       coneCtx.restore();
     }
 
-    // 4) Dermal Wrinkles & Micro-Pore Texture ABOVE Subdermal Veins
+    // 4) Epidermal Pore & Wrinkle Texture ABOVE Subsurface Veins
     const dermisPattern = coneCtx.createPattern(dermisTile, "repeat");
     if (dermisPattern) {
       coneCtx.save();
       coneCtx.globalCompositeOperation = mode === "raw_nir" ? "multiply" : "overlay";
-      coneCtx.globalAlpha = mode === "raw_nir" ? 0.92 : 0.32;
+      coneCtx.globalAlpha = mode === "raw_nir" ? 0.90 : 0.30;
       coneCtx.fillStyle = dermisPattern;
       coneCtx.fillRect(0, 0, w, h);
       coneCtx.restore();
     }
 
-    // 5) Live Optical Sensor Film Grain / CMOS Read Noise
+    // 5) Optical Sensor Grain (film grain)
     const grainPattern = coneCtx.createPattern(grainTile, "repeat");
     if (grainPattern) {
-      const grainOffsetX = Math.floor((nowMs * 0.37) % 256);
-      const grainOffsetY = Math.floor((nowMs * 0.53) % 256);
+      const gx = Math.floor((nowMs * 0.35) % 256);
+      const gy = Math.floor((nowMs * 0.51) % 256);
       coneCtx.save();
-      coneCtx.translate(-grainOffsetX, -grainOffsetY);
+      coneCtx.translate(-gx, -gy);
       coneCtx.globalCompositeOperation = "overlay";
-      coneCtx.globalAlpha = mode === "raw_nir" ? 0.55 : 0.35;
+      coneCtx.globalAlpha = mode === "raw_nir" ? 0.52 : 0.32;
       coneCtx.fillStyle = grainPattern;
-      coneCtx.fillRect(grainOffsetX, grainOffsetY, w, h);
+      coneCtx.fillRect(gx, gy, w, h);
       coneCtx.restore();
     }
 
-    // 6) Soft-Edged NIR Illumination Cone Mask (Everything outside fades smoothly to #000000!)
+    // 6) Soft-Edged NIR LED Illumination Circle (outer edges remain dark #000000)
     coneCtx.globalCompositeOperation = "destination-in";
-    coneCtx.save();
-    coneCtx.translate(beamX, beamY);
-    coneCtx.scale(1.0, coneRy / coneRx);
-    const coneMask = coneCtx.createRadialGradient(0, 0, coneRx * 0.14, 0, 0, coneRx);
+    const coneMask = coneCtx.createRadialGradient(
+      beamX,
+      beamY,
+      coneRadius * 0.16,
+      beamX,
+      beamY,
+      coneRadius
+    );
     coneMask.addColorStop(0.0, "rgba(0, 0, 0, 1.0)");
-    coneMask.addColorStop(0.52, "rgba(0, 0, 0, 0.92)");
-    coneMask.addColorStop(0.78, "rgba(0, 0, 0, 0.42)");
+    coneMask.addColorStop(0.55, "rgba(0, 0, 0, 0.92)");
+    coneMask.addColorStop(0.80, "rgba(0, 0, 0, 0.42)");
     coneMask.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
     coneCtx.fillStyle = coneMask;
-    coneCtx.beginPath();
-    coneCtx.arc(0, 0, coneRx + 2, 0, Math.PI * 2);
-    coneCtx.fill();
-    coneCtx.restore();
+    coneCtx.fillRect(0, 0, w, h);
 
     coneCtx.restore();
-
-    // Composite final illuminated cone onto pure black canvas
     ctx.drawImage(coneCanvas, 0, 0, w, h);
   }
 
   function resizeCanvas() {
+    const rect = canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const pixW = Math.max(1, Math.round(w * dpr));
-    const pixH = Math.max(1, Math.round(h * dpr));
-    if (canvas.width !== pixW || canvas.height !== pixH) {
-      canvas.width = pixW;
-      canvas.height = pixH;
+    const targetW = Math.max(1, Math.round(rect.width * dpr));
+    const targetH = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
-    return { w, h, dpr };
+    return { w: rect.width, h: rect.height, dpr };
   }
 
   function renderLoop(nowMs) {
     const { w, h, dpr } = resizeCanvas();
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderOpticalSensorFeed(w, h, dpr, nowMs);
-    ctx.restore();
+    if (w > 2 && h > 2) {
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      renderOpticalFeed(w, h, dpr, nowMs);
+      ctx.restore();
+    }
     window.requestAnimationFrame(renderLoop);
   }
 
-  function updateMinimalCornerTag() {
-    const gain = Math.round(clamp(state.intensity, 0, 100));
-    nirTag.textContent = `NIR-630nm | GAIN: ${String(gain).padStart(2, "0")}%`;
-    nirTag.style.opacity = state.laser_active ? "1" : "0.35";
+  // Dashboard UI Sync
+  function syncDashboardUI() {
+    const canonicalMode = normalizeMode(state.mode);
+    state.mode = canonicalMode;
+
+    // ESP32 Connection Badges (5-second timeout managed by backend)
+    if (state.esp32_online) {
+      navEspBadge.classList.add("is-online");
+      navEspBadge.classList.remove("is-waiting");
+      navEspText.textContent = "ESP32: QOŞULUB";
+
+      cardEspChip.classList.add("is-online");
+      cardEspChip.classList.remove("is-waiting");
+      cardEspChip.textContent = "QOŞULUB";
+      wifiSignalText.textContent = "AKTİV (Wi-Fi)";
+    } else {
+      navEspBadge.classList.remove("is-online");
+      navEspBadge.classList.add("is-waiting");
+      navEspText.textContent = "ESP32: GÖZLƏNİLİR";
+
+      cardEspChip.classList.remove("is-online");
+      cardEspChip.classList.add("is-waiting");
+      cardEspChip.textContent = "GÖZLƏNİLİR";
+      wifiSignalText.textContent = "STANDBY";
+    }
+
+    const ip = state.server_ip || "127.0.0.1";
+    navIpBadge.textContent = `Wi-Fi IP: ${ip}`;
+    cardIpText.textContent = `${ip}:5000`;
+
+    gyroStatusText.textContent = state.gyro_online ? "AKTİV (/sensor)" : "MƏRKƏZ FOKUS";
+
+    modeButtons.forEach((btn) => {
+      const selected = btn.dataset.mode === canonicalMode;
+      btn.classList.toggle("is-selected", selected);
+      btn.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
+
+    const clampedSlider = clamp(state.intensity, 10, 100);
+    if (!draggingIntensity) {
+      intensitySlider.value = String(clampedSlider);
+    }
+    potValueChip.textContent = `${state.intensity}%`;
+    depthValueLabel.textContent = `${Number(state.depth_mm).toFixed(1)} mm`;
+
+    voltageReadout.textContent = `${Number(state.voltage).toFixed(2)} V`;
+    currentReadout.textContent = `${state.current_ma} mA`;
+
+    if (state.laser_active) {
+      laserToggleBtn.classList.add("is-on");
+      laserToggleBtn.classList.remove("is-off");
+      laserToggleText.textContent = "Skaneri Söndür";
+    } else {
+      laserToggleBtn.classList.remove("is-on");
+      laserToggleBtn.classList.add("is-off");
+      laserToggleText.textContent = "Skaneri Yandır";
+    }
+  }
+
+  async function postControl(partial) {
+    try {
+      const resp = await fetch(API_CONTROL_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...partial, source: "web" }),
+      });
+      if (!resp.ok) return;
+      Object.assign(state, await resp.json());
+      syncDashboardUI();
+    } catch {
+      // Keep responsive local state
+    }
+  }
+
+  function scheduleControlUpdate(partial) {
+    if (pendingControlTimer) clearTimeout(pendingControlTimer);
+    pendingControlTimer = setTimeout(() => {
+      postControl(partial);
+    }, 45);
   }
 
   let pollingInFlight = false;
@@ -722,8 +801,12 @@
       const resp = await fetch(API_STATE_URL, { cache: "no-store" });
       if (!resp.ok) return;
       const remote = await resp.json();
+      if (draggingIntensity) {
+        delete remote.intensity;
+        delete remote.depth_mm;
+      }
       Object.assign(state, remote);
-      updateMinimalCornerTag();
+      syncDashboardUI();
     } catch {
       // Ignore transient network errors
     } finally {
@@ -731,8 +814,51 @@
     }
   }
 
-  // Zero mouse event listeners on canvas/window; purely hardware/gyro/CV driven
-  updateMinimalCornerTag();
+  // Dashboard Control Handlers (Zero mouse handlers on nirCanvas!)
+  modeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.mode;
+      if (!mode) return;
+      state.mode = mode;
+      syncDashboardUI();
+      postControl({ mode });
+    });
+  });
+
+  intensitySlider.addEventListener("pointerdown", () => {
+    draggingIntensity = true;
+  });
+  const clearDrag = () => {
+    draggingIntensity = false;
+  };
+  window.addEventListener("pointerup", clearDrag);
+  window.addEventListener("pointercancel", clearDrag);
+  window.addEventListener("blur", clearDrag);
+
+  intensitySlider.addEventListener("input", () => {
+    const intensity = Number(intensitySlider.value);
+    state.intensity = intensity;
+    state.depth_mm = Number((1.2 + (intensity / 100) * (8.5 - 1.2)).toFixed(1));
+    state.current_ma = state.laser_active ? Math.round((intensity / 100) * 472) : 0;
+    syncDashboardUI();
+    scheduleControlUpdate({ intensity });
+  });
+
+  laserToggleBtn.addEventListener("click", () => {
+    state.laser_active = !state.laser_active;
+    state.current_ma = state.laser_active ? Math.round((state.intensity / 100) * 472) : 0;
+    syncDashboardUI();
+    postControl({ laser_active: state.laser_active });
+  });
+
+  captureBtn.addEventListener("click", () => {
+    const link = document.createElement("a");
+    link.download = `veinoptix-630nm-${Date.now()}.png`;
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+  });
+
+  syncDashboardUI();
   pollServerState();
   setInterval(pollServerState, POLL_INTERVAL_MS);
   window.requestAnimationFrame(renderLoop);

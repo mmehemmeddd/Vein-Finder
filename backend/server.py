@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ FRONTEND_DIR = BASE_DIR / "frontend"
 DEPTH_MIN_MM = 1.2
 DEPTH_MAX_MM = 8.5
 MAX_LED_CURRENT_MA = 472
-ESP32_TIMEOUT_SEC = 4.0
+ESP32_TIMEOUT_SEC = 5.0
 
 app = Flask(
     __name__,
@@ -39,8 +40,27 @@ _device_state: dict[str, Any] = {
     "pwm_duty": 184,
     "depth_mm": 6.5,
     "mode": "raw_nir",
+    "voltage": 4.20,
     "current_ma": 340,
 }
+
+
+def _detect_lan_ip() -> str:
+    """Best-effort detection of the host machine's active LAN Wi-Fi IP address."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("10.255.255.255", 1))
+        ip = sock.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return "127.0.0.1"
+
+
+_SERVER_LAN_IP = _detect_lan_ip()
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -61,8 +81,17 @@ def _coerce_bool(value: Any) -> bool:
     raise ValueError(f"Invalid boolean value: {value!r}")
 
 
+def _normalize_mode(mode_raw: str) -> str:
+    m = mode_raw.strip().lower()
+    if m in {"clinical_green", "green_projection", "green"}:
+        return "clinical_green"
+    if m in {"raw_nir", "raw", "nir"}:
+        return "raw_nir"
+    return m
+
+
 def _recalculate_telemetry(state: dict[str, Any]) -> None:
-    """Compute optical penetration depth (1.2-8.5 mm), LED PWM duty, and drive current."""
+    """Compute optical penetration depth (1.2-8.5 mm), PWM duty, and LED current."""
     intensity = int(_clamp(round(float(state["intensity"])), 0, 100))
     state["intensity"] = intensity
 
@@ -73,12 +102,17 @@ def _recalculate_telemetry(state: dict[str, Any]) -> None:
     )
 
     if state["laser_active"]:
-        state["current_ma"] = int(round(ratio * MAX_LED_CURRENT_MA))
+        current_ma = int(round(ratio * MAX_LED_CURRENT_MA))
+        state["current_ma"] = current_ma
         if "pwm_override" not in state:
             state["pwm_duty"] = int(round(ratio * 255))
     else:
+        current_ma = 0
         state["current_ma"] = 0
         state["pwm_duty"] = 0
+
+    if "voltage_override" not in state:
+        state["voltage"] = round(4.25 - (current_ma / 1000.0) * 0.15, 2)
 
 
 def _is_esp32_request(payload: dict[str, Any] | None = None) -> bool:
@@ -121,8 +155,10 @@ def _build_state_response() -> dict[str, Any]:
         "camera_online": vision_data["camera_online"],
         "gyro_online": vision_data["gyro_online"],
         "vein_confidence": vision_data["vein_confidence"],
+        "voltage": round(float(_device_state["voltage"]), 2),
         "current_ma": int(_device_state["current_ma"]),
         "esp32_online": esp32_online,
+        "server_ip": _SERVER_LAN_IP,
     }
 
 
@@ -184,12 +220,19 @@ def update_control():
                     _device_state["intensity"] = int(round((pwm_val / 255.0) * 100.0))
 
             if "mode" in payload:
-                mode_val = str(payload["mode"]).strip()
+                mode_val = _normalize_mode(str(payload["mode"]))
                 if not mode_val:
                     return jsonify({"error": "mode must be a non-empty string"}), 400
                 _device_state["mode"] = mode_val
 
-            # Allow ESP32 hardware coordinates if supplied, never web/mouse
+            if "voltage" in payload:
+                _device_state["voltage"] = round(
+                    _clamp(float(payload["voltage"]), 0.0, 6.0), 2
+                )
+                _device_state["voltage_override"] = True
+            elif "intensity" in payload or "laser_active" in payload:
+                _device_state.pop("voltage_override", None)
+
             if is_esp32 and ("scan_x" in payload or "scan_y" in payload):
                 cur = vision_engine.get_telemetry()
                 sx = float(payload.get("scan_x", cur["scan_x"]))
