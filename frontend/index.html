@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VeinOptix Pro 630nm • NIR Subcutaneous Vein Scanner | VenoTech</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23060a12'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%2310b981' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%23ef4444'/%3E%3C/svg%3E"
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="device-shell">
+    <!-- Üst Başlıq (Header) -->
+    <header class="device-header">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="optical-ring"></span>
+          <span class="optical-core"></span>
+        </div>
+        <div class="brand-titles">
+          <div class="brand-top-row">
+            <h1 class="device-title">VEINOPTIX PRO &bull; 630nm SUBCUTANEOUS SCANNER</h1>
+            <span class="team-badge">VenoTech</span>
+          </div>
+          <p class="device-subtitle">NIR Optical Subcutaneous Vein Projection &amp; Anatomical Forearm Simulation</p>
+        </div>
+      </div>
+
+      <div class="header-metrics">
+        <div class="metric-pill status-pill is-active" id="systemStatusPill">
+          <span class="status-dot" id="systemStatusDot"></span>
+          <div class="metric-copy">
+            <span class="metric-label">SİSTEM STATUSU</span>
+            <span class="metric-value" id="systemStatusText">OPTİK SKAN AKTİV</span>
+          </div>
+        </div>
+
+        <div class="metric-pill">
+          <div class="metric-copy">
+            <span class="metric-label">DALĞA UZUNLUĞU</span>
+            <span class="metric-value mono">625&ndash;660 nm NIR</span>
+          </div>
+        </div>
+
+        <div class="metric-pill">
+          <div class="metric-copy">
+            <span class="metric-label">HEMOQLOBİN İNDEKSİ</span>
+            <span class="metric-value mono" id="hemoglobinIndex">HbO<sub>2</sub> / Deoxy-Hb</span>
+          </div>
+        </div>
+
+        <div class="metric-pill esp-pill is-standby" id="esp32StatusPill">
+          <span class="esp-dot" id="esp32StatusDot"></span>
+          <div class="metric-copy">
+            <span class="metric-label">APARAT KÖRPÜSÜ</span>
+            <span class="metric-value mono" id="esp32StatusText">SIMULATION STANDBY</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Əsas İş Sahəsi -->
+    <main class="scanner-workspace">
+      <!-- Mərkəzi Skaner Ekranı (HTML5 High-DPI Canvas) -->
+      <section class="viewport-panel" aria-label="Subcutaneous Vein Optical Viewport">
+        <div class="viewport-frame" id="viewportFrame">
+          <!-- Tibbi Nişangah Küncləri -->
+          <div class="reticle-corner corner-tl" aria-hidden="true"></div>
+          <div class="reticle-corner corner-tr" aria-hidden="true"></div>
+          <div class="reticle-corner corner-bl" aria-hidden="true"></div>
+          <div class="reticle-corner corner-br" aria-hidden="true"></div>
+
+          <!-- Üst Millimetr Anatomik Xətkeş Şkalası -->
+          <div class="ruler-top" aria-hidden="true">
+            <div class="ruler-track-h" id="rulerHorizontal">
+              <span>0 mm</span>
+              <span>25</span>
+              <span>50</span>
+              <span>75</span>
+              <span>100</span>
+              <span>125</span>
+              <span>150</span>
+              <span>175</span>
+              <span>200 mm</span>
+            </div>
+          </div>
+
+          <!-- Sol Millimetr Anatomik Xətkeş Şkalası -->
+          <div class="ruler-left" aria-hidden="true">
+            <div class="ruler-track-v" id="rulerVertical">
+              <span>PROXIMAL (DİRSƏK)</span>
+              <span>20 mm</span>
+              <span>40 mm</span>
+              <span>60 mm</span>
+              <span>80 mm</span>
+              <span>100 mm</span>
+              <span>DISTAL (BİLƏK)</span>
+            </div>
+          </div>
+
+          <!-- Üst-sağ HUD nişanı -->
+          <div class="viewport-hud-top">
+            <span class="hud-chip mono" id="hudModeChip">MODE: CLN-GREEN 630nm</span>
+            <span class="hud-chip mono" id="hudRegionChip">REGION: ORTA ÖN QOL</span>
+          </div>
+
+          <!-- High-DPI Interaktiv Canvas -->
+          <canvas id="veinCanvas" aria-label="Interactive Forearm Vein Scanner Simulation"></canvas>
+
+          <!-- Alt Canlı Telemetriya Zolağı -->
+          <div class="telemetry-strip">
+            <div class="telemetry-item">
+              <span class="telemetry-label">Nüfuzetmə dərinliyi:</span>
+              <span class="telemetry-value mono" id="telemetryDepth">6.5 mm</span>
+            </div>
+            <div class="telemetry-divider" aria-hidden="true"></div>
+            <div class="telemetry-item">
+              <span class="telemetry-label">Damar diametri:</span>
+              <span class="telemetry-value mono" id="telemetryDiameter">2.4 mm</span>
+            </div>
+            <div class="telemetry-divider" aria-hidden="true"></div>
+            <div class="telemetry-item pulse-item">
+              <span class="pulse-heart-dot" id="pulseBeatDot" aria-hidden="true"></span>
+              <span class="telemetry-label">Nəbz sinxronizasiyası:</span>
+              <span class="telemetry-value mono" id="telemetryPulse">74 BPM</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Sağ İdarəetmə Paneli -->
+      <aside class="control-panel" aria-label="Scanner Controls and Telemetry">
+        <!-- 1. Skaner Rejimləri -->
+        <section class="control-card">
+          <div class="card-header">
+            <h2 class="card-title">SKANER REJİMLƏRİ</h2>
+            <span class="card-tag mono">OPTICAL LUT</span>
+          </div>
+          <div class="mode-selector" id="modeSelector" role="radiogroup" aria-label="Skaner Rejimləri">
+            <button
+              type="button"
+              class="mode-btn is-selected"
+              data-mode="clinical_green"
+              aria-pressed="true"
+            >
+              <span class="mode-index mono">01</span>
+              <span class="mode-info">
+                <span class="mode-name">Klinik Yaşıl (VeinViewer)</span>
+                <span class="mode-desc">Yüksək kontrastlı 532/630nm projeksiya</span>
+              </span>
+              <span class="mode-swatch swatch-green" aria-hidden="true"></span>
+            </button>
+
+            <button
+              type="button"
+              class="mode-btn"
+              data-mode="natural_skin"
+              aria-pressed="false"
+            >
+              <span class="mode-index mono">02</span>
+              <span class="mode-info">
+                <span class="mode-name">Dəri Üstü Proyeksiya (Natural Skin)</span>
+                <span class="mode-desc">Epidermal toxuma + AR damar konturu</span>
+              </span>
+              <span class="mode-swatch swatch-skin" aria-hidden="true"></span>
+            </button>
+
+            <button
+              type="button"
+              class="mode-btn"
+              data-mode="thermal"
+              aria-pressed="false"
+            >
+              <span class="mode-index mono">03</span>
+              <span class="mode-info">
+                <span class="mode-name">İnfraqırmızı Termal (NIR Thermal)</span>
+                <span class="mode-desc">HbO<sub>2</sub> termal udulma xəritəsi</span>
+              </span>
+              <span class="mode-swatch swatch-thermal" aria-hidden="true"></span>
+            </button>
+          </div>
+        </section>
+
+        <!-- 2. İşıq Gücü və Dərinlik Sürgüsü -->
+        <section class="control-card">
+          <div class="card-header">
+            <h2 class="card-title">İŞIQ GÜCÜ VƏ DƏRİNLİK</h2>
+            <span class="card-badge mono" id="intensitySourceBadge">MANUAL / POT</span>
+          </div>
+          <div class="slider-readout-row">
+            <div class="readout-box">
+              <span class="readout-label">630nm İntensivlik</span>
+              <span class="readout-value mono" id="intensityValueLabel">72%</span>
+            </div>
+            <div class="readout-box">
+              <span class="readout-label">Fokus Dərinliyi</span>
+              <span class="readout-value mono accent-cyan" id="depthValueLabel">6.5 mm</span>
+            </div>
+          </div>
+          <input
+            type="range"
+            id="intensitySlider"
+            class="medical-slider"
+            min="0"
+            max="100"
+            step="1"
+            value="72"
+            aria-label="İşıq Gücü və Dərinlik Sürgüsü"
+          />
+          <div class="slider-scale mono">
+            <span>0% (1.2 mm)</span>
+            <span>50% (4.9 mm)</span>
+            <span>100% (8.5 mm)</span>
+          </div>
+        </section>
+
+        <!-- 3. Skaner Başlığı Mövqeyi -->
+        <section class="control-card">
+          <div class="card-header">
+            <h2 class="card-title">SKANER BAŞLIĞI MÖVQEYİ</h2>
+            <span class="card-tag mono" id="probeRegionLabel">ÖN QOL</span>
+          </div>
+          <div class="slider-readout-row">
+            <div class="readout-box">
+              <span class="readout-label">Anatomik Ox</span>
+              <span class="readout-value mono" id="scanPosValueLabel">50%</span>
+            </div>
+            <div class="readout-box">
+              <span class="readout-label">Zona</span>
+              <span class="readout-value mono" id="scanZoneLabel">Medial Forearm</span>
+            </div>
+          </div>
+          <input
+            type="range"
+            id="scanPosSlider"
+            class="medical-slider"
+            min="0"
+            max="100"
+            step="1"
+            value="50"
+            aria-label="Skaner Başlığı Mövqeyi"
+          />
+          <div class="slider-scale mono">
+            <span>Dirsək İçi (0%)</span>
+            <span>Orta (50%)</span>
+            <span>Bilək (100%)</span>
+          </div>
+        </section>
+
+        <!-- 4. Buck-Boost Güc Monitoru -->
+        <section class="control-card power-card">
+          <div class="card-header">
+            <h2 class="card-title">BUCK-BOOST GÜC MONİTORU</h2>
+            <span class="card-tag mono">630nm DRIVER</span>
+          </div>
+          <div class="power-grid">
+            <div class="power-metric">
+              <span class="power-label">Bəsləmə Gərginliyi</span>
+              <span class="power-value mono" id="voltageReadout">4.20 V</span>
+            </div>
+            <div class="power-metric">
+              <span class="power-label">LED Cərəyanı</span>
+              <span class="power-value mono accent-green" id="currentReadout">340 mA</span>
+            </div>
+          </div>
+          <div class="current-bar-track" aria-hidden="true">
+            <div class="current-bar-fill" id="currentLoadBar" style="width: 72%"></div>
+          </div>
+        </section>
+
+        <!-- 5. Əsas Düymələr -->
+        <section class="control-actions">
+          <button type="button" class="action-btn btn-primary is-on" id="laserToggleBtn">
+            <span class="btn-led" aria-hidden="true"></span>
+            <span id="laserToggleText">OPTİK LED SKANERİ DAYANDIR</span>
+          </button>
+
+          <button type="button" class="action-btn btn-secondary" id="pulseTestBtn">
+            <span class="pulse-icon" aria-hidden="true">&#9829;</span>
+            <span>NƏBZİ TEST ET (PULSE SYNC)</span>
+          </button>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script src="scanner_sim.js" defer></script>
+</body>
+</html>
