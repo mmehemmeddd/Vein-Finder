@@ -1,11 +1,12 @@
 /**
- * VeinOptix Pro - 630nm NIR Subcutaneous Vein Visualization Engine
+ * VEINOPTIX-630 - Raw NIR Optical Sensor Visualization Engine
  *
- * - Real raw NIR optical image synthesis inside soft-edged 1W LED illumination circle
- * - Deterministic Perlin/fBm fractal noise for natural tortuous vessels, dermal pores,
- *   subsurface scattering blur & CMOS sensor film grain
- * - Zero pulse animation (steady optical shadows), zero mouse movement on canvas
- * - Full sync with ESP32 (/api/control) and Phone Gyroscope (/sensor)
+ * - Zero game elements: no PPG waveform, no pulsation, no TARGET LOCKED, no canvas text, no mouse positioning
+ * - Soft-edged 630nm NIR Illumination Cone (dim ambient forearm contour when emitter is OFF)
+ * - Continuous tapered Perlin/fBm vascular polygons (V. cephalica, V. basilica, V. mediana cubiti + capillaries)
+ * - Multi-layer Subsurface Scattering (ctx.filter blur + depth-gated penetration 1.5-8.0 mm)
+ * - 3D cylindrical volume, dermal pore texture & dynamic micro film-grain sensor noise
+ * - 2 Clinical Modes: RAW NIR MONOCHROME & CLINICAL GREEN (#00E5A8)
  */
 (() => {
   "use strict";
@@ -15,7 +16,7 @@
   const API_VEIN_MAP_URL = "/api/vision/vein_map";
   const POLL_INTERVAL_MS = 100;
 
-  // DOM Elements
+  // DOM Elements (bound strictly to IEC 60601 index.html dashboard)
   const canvas = document.getElementById("nirCanvas");
   const ctx = canvas.getContext("2d");
 
@@ -40,7 +41,7 @@
   const laserToggleText = document.getElementById("laserToggleText");
   const captureBtn = document.getElementById("captureBtn");
 
-  // Authoritative State
+  // Authoritative Scanner State
   const state = {
     laser_active: true,
     intensity: 72,
@@ -67,11 +68,11 @@
     liveVeinMapReady = true;
   };
 
-  // Offscreen optical cone compositing canvas
+  // Offscreen Optical Illumination Cone Buffer
   const coneCanvas = document.createElement("canvas");
   const coneCtx = coneCanvas.getContext("2d");
 
-  // Offscreen dermal tissue tile & CMOS sensor noise grain tile
+  // Offscreen Dermal Pore Texture & Dynamic Micro Film-Grain Tiles
   const dermisTile = document.createElement("canvas");
   dermisTile.width = 512;
   dermisTile.height = 512;
@@ -80,7 +81,7 @@
   grainTile.width = 256;
   grainTile.height = 256;
 
-  // Deterministic 2D Perlin / fBm Noise
+  // Deterministic 2D Perlin / fBm Noise Engine
   const perm = buildPermTable(63085);
 
   function buildPermTable(seed) {
@@ -170,12 +171,12 @@
         const n2 = fbm2D(nx * 46 + 11.7, ny * 46 + 2.9, 3);
         const ridge = Math.abs(perlin2D(nx * 28 + 1.2, ny * 10 + 5.8));
 
-        const shade = clamp(128 + n1 * 26 + n2 * 18 - (1.0 - ridge) * 10, 75, 175);
+        const shade = clamp(128 + n1 * 28 + n2 * 18 - (1.0 - ridge) * 11, 70, 180);
         const idx = (y * w + x) * 4;
         data[idx] = shade;
         data[idx + 1] = shade;
         data[idx + 2] = shade;
-        data[idx + 3] = 44;
+        data[idx + 3] = 48;
       }
     }
     tctx.putImageData(img, 0, 0);
@@ -186,24 +187,26 @@
       return s / 4294967296;
     };
 
+    // Fine Langer dermal creases
     tctx.lineWidth = 0.7;
-    for (let i = 0; i < 420; i++) {
+    for (let i = 0; i < 450; i++) {
       const x = rand() * w;
       const y = rand() * h;
       const len = 10 + rand() * 26;
       const ang = (rand() > 0.5 ? 0.16 : -0.16) + (rand() - 0.5) * 0.22;
-      tctx.strokeStyle = `rgba(38, 40, 44, ${0.04 + rand() * 0.05})`;
+      tctx.strokeStyle = `rgba(32, 34, 38, ${0.04 + rand() * 0.055})`;
       tctx.beginPath();
       tctx.moveTo(x, y);
       tctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
       tctx.stroke();
     }
 
-    for (let i = 0; i < 2200; i++) {
+    // Epidermal pores
+    for (let i = 0; i < 2600; i++) {
       const x = rand() * w;
       const y = rand() * h;
       const r = 0.4 + rand() * 0.9;
-      tctx.fillStyle = `rgba(26, 28, 32, ${0.05 + rand() * 0.08})`;
+      tctx.fillStyle = `rgba(22, 24, 28, ${0.055 + rand() * 0.085})`;
       tctx.beginPath();
       tctx.arc(x, y, r, 0, Math.PI * 2);
       tctx.fill();
@@ -221,7 +224,7 @@
       data[i] = v;
       data[i + 1] = v;
       data[i + 2] = v;
-      data[i + 3] = 24;
+      data[i + 3] = 28;
     }
     tctx.putImageData(img, 0, 0);
   }
@@ -245,7 +248,7 @@
     tipRadiusMm,
     noiseSeed,
     segments,
-    wobble = 0.042,
+    wobble = 0.044,
     samplesPerSeg = 22,
   }) {
     const rawPts = [];
@@ -269,42 +272,51 @@
       return {
         u: pt.u + nU * wobble * (0.28 + 0.72 * env),
         v: pt.v + nV * wobble * 0.45 * env,
-        radiusMm: Math.max(0.35, radiusMm),
+        radiusMm: Math.max(0.32, radiusMm),
       };
     });
 
     return { depthMm, points };
   }
 
+  /**
+   * Anatomical Forearm Vascular Tree (Depth levels: 1.5 mm - 8.0 mm):
+   * - Superficial trunks (V. cephalica, V. basilica, V. mediana cubiti): 1.6 - 2.8 mm
+   * - Intermediate communicating tributaries: 3.1 - 5.0 mm
+   * - Deep muscular veins & micro-capillary arbors: 5.2 - 8.0 mm
+   */
   function buildFractalVascularNetwork() {
     const list = [];
 
-    // Primary Magistral Veins + Central Forearm Bifurcation Junction (around v=0.45..0.55)
+    // 1. Primary Magistral Veins
     list.push(
+      // Vena cephalica (lateral trunk)
       createOrganicVessel({
-        depthMm: 2.0,
+        depthMm: 1.9,
         rootRadiusMm: 2.05,
-        tipRadiusMm: 1.75,
+        tipRadiusMm: 1.7,
         noiseSeed: 1.4,
-        wobble: 0.045,
+        wobble: 0.046,
         segments: [
           [{ u: -0.45, v: 0.96 }, { u: -0.48, v: 0.78 }, { u: -0.43, v: 0.60 }, { u: -0.37, v: 0.46 }],
           [{ u: -0.37, v: 0.46 }, { u: -0.35, v: 0.33 }, { u: -0.42, v: 0.20 }, { u: -0.47, v: 0.04 }],
         ],
       }),
+      // Vena basilica (medial trunk)
       createOrganicVessel({
-        depthMm: 2.7,
+        depthMm: 2.6,
         rootRadiusMm: 1.95,
-        tipRadiusMm: 1.65,
+        tipRadiusMm: 1.6,
         noiseSeed: 3.9,
-        wobble: 0.045,
+        wobble: 0.046,
         segments: [
           [{ u: 0.43, v: 0.96 }, { u: 0.46, v: 0.76 }, { u: 0.40, v: 0.58 }, { u: 0.36, v: 0.44 }],
           [{ u: 0.36, v: 0.44 }, { u: 0.34, v: 0.30 }, { u: 0.41, v: 0.17 }, { u: 0.46, v: 0.04 }],
         ],
       }),
+      // Vena mediana cubiti (diagonal cubital fossa bridge)
       createOrganicVessel({
-        depthMm: 1.8,
+        depthMm: 1.6,
         rootRadiusMm: 2.25,
         tipRadiusMm: 1.95,
         noiseSeed: 6.2,
@@ -313,12 +325,13 @@
           [{ u: -0.42, v: 0.27 }, { u: -0.18, v: 0.23 }, { u: 0.14, v: 0.17 }, { u: 0.41, v: 0.14 }],
         ],
       }),
+      // Vena mediana antebrachii (central forearm trunk)
       createOrganicVessel({
-        depthMm: 2.4,
+        depthMm: 2.3,
         rootRadiusMm: 1.85,
-        tipRadiusMm: 1.55,
+        tipRadiusMm: 1.5,
         noiseSeed: 9.7,
-        wobble: 0.045,
+        wobble: 0.046,
         segments: [
           [{ u: 0.02, v: 0.96 }, { u: -0.05, v: 0.78 }, { u: 0.04, v: 0.60 }, { u: -0.01, v: 0.47 }],
           [{ u: -0.01, v: 0.47 }, { u: -0.05, v: 0.35 }, { u: -0.01, v: 0.24 }, { u: 0.09, v: 0.18 }],
@@ -326,12 +339,12 @@
       })
     );
 
-    // Central Forearm Communicating Junction + Mid/Deep Tributaries
+    // 2. Intermediate Communicating Veins & Branches (3.1 - 5.2 mm)
     list.push(
       createOrganicVessel({
         depthMm: 3.3,
-        rootRadiusMm: 1.45,
-        tipRadiusMm: 0.95,
+        rootRadiusMm: 1.4,
+        tipRadiusMm: 0.9,
         noiseSeed: 12.1,
         segments: [
           [{ u: -0.01, v: 0.47 }, { u: -0.14, v: 0.44 }, { u: -0.26, v: 0.46 }, { u: -0.37, v: 0.46 }],
@@ -339,44 +352,44 @@
       }),
       createOrganicVessel({
         depthMm: 3.6,
-        rootRadiusMm: 1.4,
-        tipRadiusMm: 0.95,
+        rootRadiusMm: 1.35,
+        tipRadiusMm: 0.9,
         noiseSeed: 15.8,
         segments: [
           [{ u: -0.01, v: 0.47 }, { u: 0.13, v: 0.43 }, { u: 0.24, v: 0.45 }, { u: 0.36, v: 0.44 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 4.4,
-        rootRadiusMm: 1.25,
-        tipRadiusMm: 0.80,
+        depthMm: 4.3,
+        rootRadiusMm: 1.2,
+        tipRadiusMm: 0.75,
         noiseSeed: 17.4,
         segments: [
           [{ u: -0.22, v: 0.88 }, { u: -0.26, v: 0.70 }, { u: -0.18, v: 0.54 }, { u: -0.26, v: 0.36 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 5.4,
-        rootRadiusMm: 1.2,
-        tipRadiusMm: 0.72,
+        depthMm: 5.2,
+        rootRadiusMm: 1.15,
+        tipRadiusMm: 0.7,
         noiseSeed: 19.3,
         segments: [
           [{ u: -0.29, v: 0.92 }, { u: -0.16, v: 0.72 }, { u: -0.22, v: 0.50 }, { u: -0.12, v: 0.28 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 6.3,
-        rootRadiusMm: 1.15,
-        tipRadiusMm: 0.68,
+        depthMm: 6.2,
+        rootRadiusMm: 1.1,
+        tipRadiusMm: 0.65,
         noiseSeed: 22.7,
         segments: [
           [{ u: 0.26, v: 0.91 }, { u: 0.18, v: 0.70 }, { u: 0.26, v: 0.50 }, { u: 0.18, v: 0.30 }],
         ],
       }),
       createOrganicVessel({
-        depthMm: 7.4,
-        rootRadiusMm: 1.05,
-        tipRadiusMm: 0.60,
+        depthMm: 7.3,
+        rootRadiusMm: 1.0,
+        tipRadiusMm: 0.58,
         noiseSeed: 27.1,
         segments: [
           [{ u: 0.06, v: 0.86 }, { u: 0.13, v: 0.64 }, { u: -0.08, v: 0.46 }, { u: 0.04, v: 0.24 }],
@@ -384,20 +397,20 @@
       })
     );
 
-    // Fine Branching Capillaries & Deep Venules (progressively revealed with Gain)
+    // 3. Fine Capillary Arborizations & Deep Subdermal Plexuses (2.4 - 8.0 mm)
     const capillarySpecs = [
-      { d: 2.3, r0: 0.85, r1: 0.42, p: [{ u: -0.40, v: 0.64 }, { u: -0.28, v: 0.60 }, { u: -0.18, v: 0.56 }, { u: -0.08, v: 0.52 }] },
-      { d: 2.8, r0: 0.82, r1: 0.40, p: [{ u: 0.40, v: 0.66 }, { u: 0.28, v: 0.62 }, { u: 0.18, v: 0.58 }, { u: 0.06, v: 0.54 }] },
-      { d: 3.4, r0: 0.86, r1: 0.44, p: [{ u: -0.36, v: 0.38 }, { u: -0.24, v: 0.41 }, { u: -0.14, v: 0.37 }, { u: -0.03, v: 0.40 }] },
-      { d: 4.3, r0: 0.78, r1: 0.38, p: [{ u: 0.01, v: 0.75 }, { u: 0.14, v: 0.71 }, { u: 0.24, v: 0.77 }, { u: 0.34, v: 0.72 }] },
-      { d: 4.9, r0: 0.80, r1: 0.38, p: [{ u: -0.03, v: 0.59 }, { u: -0.14, v: 0.55 }, { u: -0.24, v: 0.61 }, { u: -0.34, v: 0.57 }] },
-      { d: 5.3, r0: 0.72, r1: 0.36, p: [{ u: 0.38, v: 0.51 }, { u: 0.26, v: 0.48 }, { u: 0.17, v: 0.52 }, { u: 0.09, v: 0.46 }] },
-      { d: 5.9, r0: 0.76, r1: 0.36, p: [{ u: -0.25, v: 0.84 }, { u: -0.12, v: 0.81 }, { u: -0.03, v: 0.85 }, { u: 0.07, v: 0.80 }] },
-      { d: 6.6, r0: 0.72, r1: 0.35, p: [{ u: -0.34, v: 0.21 }, { u: -0.23, v: 0.15 }, { u: -0.11, v: 0.13 }, { u: -0.02, v: 0.08 }] },
-      { d: 7.1, r0: 0.68, r1: 0.35, p: [{ u: 0.17, v: 0.28 }, { u: 0.26, v: 0.23 }, { u: 0.34, v: 0.26 }, { u: 0.41, v: 0.21 }] },
-      { d: 7.8, r0: 0.66, r1: 0.34, p: [{ u: -0.16, v: 0.45 }, { u: -0.07, v: 0.41 }, { u: 0.06, v: 0.38 }, { u: 0.18, v: 0.35 }] },
-      { d: 7.9, r0: 0.64, r1: 0.34, p: [{ u: -0.32, v: 0.72 }, { u: -0.21, v: 0.68 }, { u: -0.11, v: 0.73 }, { u: -0.02, v: 0.68 }] },
-      { d: 8.2, r0: 0.62, r1: 0.34, p: [{ u: 0.04, v: 0.55 }, { u: 0.15, v: 0.53 }, { u: 0.23, v: 0.57 }, { u: 0.34, v: 0.54 }] },
+      { d: 2.4, r0: 0.85, r1: 0.38, p: [{ u: -0.40, v: 0.64 }, { u: -0.28, v: 0.60 }, { u: -0.18, v: 0.56 }, { u: -0.08, v: 0.52 }] },
+      { d: 2.8, r0: 0.82, r1: 0.38, p: [{ u: 0.40, v: 0.66 }, { u: 0.28, v: 0.62 }, { u: 0.18, v: 0.58 }, { u: 0.06, v: 0.54 }] },
+      { d: 3.5, r0: 0.86, r1: 0.40, p: [{ u: -0.36, v: 0.38 }, { u: -0.24, v: 0.41 }, { u: -0.14, v: 0.37 }, { u: -0.03, v: 0.40 }] },
+      { d: 4.4, r0: 0.78, r1: 0.36, p: [{ u: 0.01, v: 0.75 }, { u: 0.14, v: 0.71 }, { u: 0.24, v: 0.77 }, { u: 0.34, v: 0.72 }] },
+      { d: 4.9, r0: 0.80, r1: 0.36, p: [{ u: -0.03, v: 0.59 }, { u: -0.14, v: 0.55 }, { u: -0.24, v: 0.61 }, { u: -0.34, v: 0.57 }] },
+      { d: 5.5, r0: 0.72, r1: 0.35, p: [{ u: 0.38, v: 0.51 }, { u: 0.26, v: 0.48 }, { u: 0.17, v: 0.52 }, { u: 0.09, v: 0.46 }] },
+      { d: 5.9, r0: 0.76, r1: 0.35, p: [{ u: -0.25, v: 0.84 }, { u: -0.12, v: 0.81 }, { u: -0.03, v: 0.85 }, { u: 0.07, v: 0.80 }] },
+      { d: 6.5, r0: 0.72, r1: 0.34, p: [{ u: -0.34, v: 0.21 }, { u: -0.23, v: 0.15 }, { u: -0.11, v: 0.13 }, { u: -0.02, v: 0.08 }] },
+      { d: 7.0, r0: 0.68, r1: 0.34, p: [{ u: 0.17, v: 0.28 }, { u: 0.26, v: 0.23 }, { u: 0.34, v: 0.26 }, { u: 0.41, v: 0.21 }] },
+      { d: 7.5, r0: 0.66, r1: 0.33, p: [{ u: -0.16, v: 0.45 }, { u: -0.07, v: 0.41 }, { u: 0.06, v: 0.38 }, { u: 0.18, v: 0.35 }] },
+      { d: 7.8, r0: 0.64, r1: 0.33, p: [{ u: -0.32, v: 0.72 }, { u: -0.21, v: 0.68 }, { u: -0.11, v: 0.73 }, { u: -0.02, v: 0.68 }] },
+      { d: 8.0, r0: 0.62, r1: 0.32, p: [{ u: 0.04, v: 0.55 }, { u: 0.15, v: 0.53 }, { u: 0.23, v: 0.57 }, { u: 0.34, v: 0.54 }] },
     ];
 
     capillarySpecs.forEach((spec, idx) => {
@@ -407,7 +420,7 @@
           rootRadiusMm: spec.r0,
           tipRadiusMm: spec.r1,
           noiseSeed: 35.0 + idx * 4.7,
-          wobble: 0.052,
+          wobble: 0.054,
           segments: [spec.p],
           samplesPerSeg: 14,
         })
@@ -468,23 +481,47 @@
     targetCtx.closePath();
   }
 
-  function drawTaperedVessel(targetCtx, geom, vessel, widthScale, strokeColor) {
+  /**
+   * Renders a vessel as a seamless, continuously tapered organic polygon ribbon
+   * (zero segment seams) for authentic subsurface scattering.
+   */
+  function fillTaperedVesselPolygon(targetCtx, geom, vessel, widthScale, fillColor) {
     const pts = vessel.points;
     if (pts.length < 2) return;
-    targetCtx.lineCap = "round";
-    targetCtx.lineJoin = "round";
-    targetCtx.strokeStyle = strokeColor;
 
-    for (let i = 0; i < pts.length - 1; i++) {
-      const pA = geom.toPixel(pts[i].u, pts[i].v);
-      const pB = geom.toPixel(pts[i + 1].u, pts[i + 1].v);
-      const avgRadMm = (pts[i].radiusMm + pts[i + 1].radiusMm) * 0.5;
-      targetCtx.lineWidth = Math.max(0.7, avgRadMm * 2.15 * widthScale);
-      targetCtx.beginPath();
-      targetCtx.moveTo(pA.x, pA.y);
-      targetCtx.lineTo(pB.x, pB.y);
-      targetCtx.stroke();
+    const pix = pts.map((pt) => ({
+      ...geom.toPixel(pt.u, pt.v),
+      halfW: Math.max(0.35, pt.radiusMm * 1.12 * widthScale),
+    }));
+
+    const leftEdge = [];
+    const rightEdge = [];
+
+    for (let i = 0; i < pix.length; i++) {
+      const pPrev = pix[Math.max(0, i - 1)];
+      const pNext = pix[Math.min(pix.length - 1, i + 1)];
+      const tx = pNext.x - pPrev.x;
+      const ty = pNext.y - pPrev.y;
+      const len = Math.hypot(tx, ty) || 1;
+      const nx = -ty / len;
+      const ny = tx / len;
+      const r = pix[i].halfW;
+
+      leftEdge.push({ x: pix[i].x + nx * r, y: pix[i].y + ny * r });
+      rightEdge.push({ x: pix[i].x - nx * r, y: pix[i].y - ny * r });
     }
+
+    targetCtx.beginPath();
+    targetCtx.moveTo(leftEdge[0].x, leftEdge[0].y);
+    for (let i = 1; i < leftEdge.length; i++) {
+      targetCtx.lineTo(leftEdge[i].x, leftEdge[i].y);
+    }
+    for (let i = rightEdge.length - 1; i >= 0; i--) {
+      targetCtx.lineTo(rightEdge[i].x, rightEdge[i].y);
+    }
+    targetCtx.closePath();
+    targetCtx.fillStyle = fillColor;
+    targetCtx.fill();
   }
 
   function normalizeMode(rawMode) {
@@ -494,17 +531,72 @@
     return "raw_nir";
   }
 
+  /**
+   * When Optical Emitter is OFF, display a faintly discernible dim forearm silhouette in darkness.
+   */
+  function renderStandbyDarkForearm(w, h, geom, nowMs) {
+    ctx.save();
+    traceForearmPath(ctx, geom);
+    ctx.clip();
+
+    const dimCyl = ctx.createLinearGradient(
+      geom.centerX - geom.maxHalfW,
+      0,
+      geom.centerX + geom.maxHalfW,
+      0
+    );
+    dimCyl.addColorStop(0.0, "rgb(7, 10, 15)");
+    dimCyl.addColorStop(0.28, "rgb(17, 21, 28)");
+    dimCyl.addColorStop(0.50, "rgb(23, 27, 35)");
+    dimCyl.addColorStop(0.72, "rgb(16, 20, 27)");
+    dimCyl.addColorStop(1.0, "rgb(7, 10, 15)");
+    ctx.fillStyle = dimCyl;
+    ctx.fillRect(0, 0, w, h);
+
+    // Faint ambient dermal texture & low-lux sensor grain
+    const dermisPattern = ctx.createPattern(dermisTile, "repeat");
+    if (dermisPattern) {
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = dermisPattern;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    const grainPattern = ctx.createPattern(grainTile, "repeat");
+    if (grainPattern) {
+      const gx = Math.floor((nowMs * 0.31) % 256);
+      const gy = Math.floor((nowMs * 0.47) % 256);
+      ctx.translate(-gx, -gy);
+      ctx.globalAlpha = 0.16;
+      ctx.fillStyle = grainPattern;
+      ctx.fillRect(gx, gy, w, h);
+    }
+    ctx.restore();
+
+    // Barely visible rim outline in darkness
+    ctx.save();
+    traceForearmPath(ctx, geom);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.10)";
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function renderOpticalFeed(w, h, dpr, nowMs) {
-    // Deep dark optical chamber outside illuminated circle
     ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, w, h);
 
+    const geom = getForearmGeometry(w, h);
+
+    // Dim ambient silhouette only when Optical Emitter is OFF
     if (!state.laser_active) {
+      renderStandbyDarkForearm(w, h, geom, nowMs);
       return;
     }
 
-    const geom = getForearmGeometry(w, h);
-    // When phone gyro is not active, keep beam focused on central vascular junction (50, 50)
+    // Subtle dim ambient forearm outside the bright illumination cone
+    renderStandbyDarkForearm(w, h, geom, nowMs);
+
+    // Keep beam focused on central vascular junction when phone gyro is inactive
     const activeX = state.gyro_online || state.camera_online ? state.scan_x : 50.0;
     const activeY = state.gyro_online || state.camera_online ? state.scan_y : 50.0;
 
@@ -525,7 +617,7 @@
     const mode = normalizeMode(state.mode);
 
     const coneRadius =
-      Math.max(148, Math.min(geom.maxHalfW * 1.42, geom.armLen * 0.31)) *
+      Math.max(150, Math.min(geom.maxHalfW * 1.44, geom.armLen * 0.31)) *
       (0.86 + intensityNorm * 0.18);
 
     const pixW = canvas.width;
@@ -548,7 +640,7 @@
     traceForearmPath(coneCtx, geom);
     coneCtx.clip();
 
-    // 1) Skin / Optical Base inside LED Circle
+    // 1) 3D Cylindrical Skin Volume inside NIR Illumination Cone
     if (mode === "raw_nir") {
       const tissueCyl = coneCtx.createLinearGradient(
         geom.centerX - geom.maxHalfW,
@@ -557,8 +649,8 @@
         0
       );
       const lum = 0.62 + intensityNorm * 0.38;
-      const cEdge = Math.round(78 * lum);
-      const cMid = Math.round(176 * lum);
+      const cEdge = Math.round(74 * lum);
+      const cMid = Math.round(174 * lum);
       const cCrest = Math.round(202 * lum);
       tissueCyl.addColorStop(0.0, `rgb(${cEdge}, ${cEdge + 2}, ${cEdge + 4})`);
       tissueCyl.addColorStop(0.24, `rgb(${cMid - 18}, ${cMid - 16}, ${cMid - 13})`);
@@ -568,66 +660,103 @@
       coneCtx.fillStyle = tissueCyl;
       coneCtx.fillRect(0, 0, w, h);
     } else {
+      // CLINICAL GREEN: High-contrast dark clinical background inside cone
       const greenBg = coneCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, coneRadius);
-      greenBg.addColorStop(0, `rgba(4, 28, 16, ${(0.84 + intensityNorm * 0.14).toFixed(3)})`);
-      greenBg.addColorStop(1, "rgba(1, 8, 5, 0.96)");
+      greenBg.addColorStop(0, `rgba(4, 24, 18, ${(0.88 + intensityNorm * 0.10).toFixed(3)})`);
+      greenBg.addColorStop(1, "rgba(2, 8, 6, 0.96)");
       coneCtx.fillStyle = greenBg;
       coneCtx.fillRect(0, 0, w, h);
     }
 
-    // 2) Steady Subdermal Vessels (Subsurface Scattering, NO Pulse Animation)
+    // 2) Multi-Layer Subsurface Scattering Vessels (1.5 mm - 8.0 mm, Static Steady Shadows)
     const sorted = [...vessels].sort((a, b) => b.depthMm - a.depthMm);
-    const gainOpacity = 0.34 + intensityNorm * 0.66;
+    const gainOpacity = 0.35 + intensityNorm * 0.65;
 
     for (const vessel of sorted) {
       const penetration = smoothstep(
-        vessel.depthMm - 1.5,
-        vessel.depthMm + 0.6,
+        vessel.depthMm - 1.35,
+        vessel.depthMm + 0.55,
         activeDepthMm
       );
       if (penetration <= 0.02) continue;
 
-      const depthBlur = clamp(1.25 + (vessel.depthMm - 1.2) * 0.92 * (1.2 - penetration * 0.4), 1.1, 8.8);
-      const alpha = clamp(penetration * gainOpacity, 0.05, 0.96);
-
-      coneCtx.save();
-      coneCtx.filter = `blur(${depthBlur.toFixed(1)}px)`;
+      const baseBlur = clamp(1.3 + (vessel.depthMm - 1.2) * 0.92 * (1.2 - penetration * 0.4), 1.2, 8.8);
+      const alpha = clamp(penetration * gainOpacity, 0.05, 0.95);
 
       if (mode === "raw_nir") {
-        drawTaperedVessel(
+        // Outer wide tissue scatter halo
+        coneCtx.save();
+        coneCtx.filter = `blur(${(baseBlur * 1.45).toFixed(1)}px)`;
+        fillTaperedVesselPolygon(
           coneCtx,
           geom,
           vessel,
-          1.45,
-          `rgba(38, 42, 46, ${(alpha * 0.36).toFixed(3)})`
+          1.65,
+          `rgba(38, 42, 46, ${(alpha * 0.28).toFixed(3)})`
         );
-        drawTaperedVessel(
+        coneCtx.restore();
+
+        // Mid subsurface hemoglobin absorption shadow
+        coneCtx.save();
+        coneCtx.filter = `blur(${baseBlur.toFixed(1)}px)`;
+        fillTaperedVesselPolygon(
           coneCtx,
           geom,
           vessel,
-          0.95,
-          `rgba(18, 20, 23, ${(alpha * 0.88).toFixed(3)})`
+          1.12,
+          `rgba(24, 27, 31, ${(alpha * 0.56).toFixed(3)})`
         );
+        coneCtx.restore();
+
+        // Inner core shadow
+        coneCtx.save();
+        coneCtx.filter = `blur(${Math.max(0.8, baseBlur * 0.65).toFixed(1)}px)`;
+        fillTaperedVesselPolygon(
+          coneCtx,
+          geom,
+          vessel,
+          0.74,
+          `rgba(16, 18, 21, ${(alpha * 0.78).toFixed(3)})`
+        );
+        coneCtx.restore();
       } else {
-        drawTaperedVessel(
+        // CLINICAL GREEN (#00E5A8 phosphor vascular projection)
+        coneCtx.save();
+        coneCtx.filter = `blur(${(baseBlur * 1.4).toFixed(1)}px)`;
+        fillTaperedVesselPolygon(
           coneCtx,
           geom,
           vessel,
-          1.45,
-          `rgba(16, 185, 129, ${(alpha * 0.34).toFixed(3)})`
+          1.6,
+          `rgba(0, 229, 168, ${(alpha * 0.24).toFixed(3)})`
         );
-        drawTaperedVessel(
+        coneCtx.restore();
+
+        coneCtx.save();
+        coneCtx.filter = `blur(${baseBlur.toFixed(1)}px)`;
+        fillTaperedVesselPolygon(
           coneCtx,
           geom,
           vessel,
-          0.88,
-          `rgba(52, 211, 153, ${(alpha * 0.92).toFixed(3)})`
+          1.0,
+          `rgba(0, 229, 168, ${(alpha * 0.88).toFixed(3)})`
         );
+        coneCtx.restore();
+
+        coneCtx.save();
+        coneCtx.filter = `blur(${Math.max(0.7, baseBlur * 0.55).toFixed(1)}px)`;
+        fillTaperedVesselPolygon(
+          coneCtx,
+          geom,
+          vessel,
+          0.56,
+          `rgba(168, 255, 228, ${(alpha * 0.72).toFixed(3)})`
+        );
+        coneCtx.restore();
       }
-      coneCtx.restore();
     }
 
-    // 3) Live Camera CLAHE + Frangi / Top-Hat overlay if physical cam connected
+    // 3) Live Camera CLAHE + Frangi / Top-Hat shadow overlay if physical cam connected
     if (state.camera_online && liveVeinMapReady) {
       coneCtx.save();
       coneCtx.globalAlpha = 0.42;
@@ -642,32 +771,32 @@
       coneCtx.restore();
     }
 
-    // 4) Epidermal Pore & Wrinkle Texture ABOVE Subsurface Veins
+    // 4) Dermal Pore & Wrinkle Texture ABOVE Subsurface Veins
     const dermisPattern = coneCtx.createPattern(dermisTile, "repeat");
     if (dermisPattern) {
       coneCtx.save();
       coneCtx.globalCompositeOperation = mode === "raw_nir" ? "multiply" : "overlay";
-      coneCtx.globalAlpha = mode === "raw_nir" ? 0.90 : 0.30;
+      coneCtx.globalAlpha = mode === "raw_nir" ? 0.90 : 0.28;
       coneCtx.fillStyle = dermisPattern;
       coneCtx.fillRect(0, 0, w, h);
       coneCtx.restore();
     }
 
-    // 5) Optical Sensor Grain (film grain)
+    // 5) Dynamic Micro Film-Grain Optical Sensor Noise
     const grainPattern = coneCtx.createPattern(grainTile, "repeat");
     if (grainPattern) {
-      const gx = Math.floor((nowMs * 0.35) % 256);
-      const gy = Math.floor((nowMs * 0.51) % 256);
+      const gx = Math.floor((nowMs * 0.41) % 256);
+      const gy = Math.floor((nowMs * 0.59) % 256);
       coneCtx.save();
       coneCtx.translate(-gx, -gy);
       coneCtx.globalCompositeOperation = "overlay";
-      coneCtx.globalAlpha = mode === "raw_nir" ? 0.52 : 0.32;
+      coneCtx.globalAlpha = mode === "raw_nir" ? 0.55 : 0.34;
       coneCtx.fillStyle = grainPattern;
       coneCtx.fillRect(gx, gy, w, h);
       coneCtx.restore();
     }
 
-    // 6) Soft-Edged NIR LED Illumination Circle (outer edges remain dark #000000)
+    // 6) Soft-Edged NIR Illumination Cone Alpha Falloff (surrounding regions stay dark)
     coneCtx.globalCompositeOperation = "destination-in";
     const coneMask = coneCtx.createRadialGradient(
       beamX,
@@ -678,7 +807,7 @@
       coneRadius
     );
     coneMask.addColorStop(0.0, "rgba(0, 0, 0, 1.0)");
-    coneMask.addColorStop(0.55, "rgba(0, 0, 0, 0.92)");
+    coneMask.addColorStop(0.54, "rgba(0, 0, 0, 0.92)");
     coneMask.addColorStop(0.80, "rgba(0, 0, 0, 0.42)");
     coneMask.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
     coneCtx.fillStyle = coneMask;
@@ -716,7 +845,6 @@
     const canonicalMode = normalizeMode(state.mode);
     state.mode = canonicalMode;
 
-    // ESP32 Connection Badges (5-second timeout managed by backend)
     if (state.esp32_online) {
       navEspBadge.classList.add("is-online");
       navEspBadge.classList.remove("is-waiting");
@@ -814,7 +942,7 @@
     }
   }
 
-  // Dashboard Control Handlers (Zero mouse handlers on nirCanvas!)
+  // Dashboard Control Handlers (Zero mouse handlers on nirCanvas)
   modeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.mode;
