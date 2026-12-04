@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>VeinOptix Gyro Sensor • Head Motion Link</title>
+  <style>
+    :root {
+      --bg: #050911;
+      --card: rgba(14, 21, 37, 0.86);
+      --border: rgba(148, 163, 184, 0.16);
+      --emerald: #10b981;
+      --emerald-bright: #34d399;
+      --red: #ef4444;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --mono: "JetBrains Mono", Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      min-height: 100dvh;
+      background:
+        radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.12), transparent 55%),
+        radial-gradient(circle at 80% 100%, rgba(239, 68, 68, 0.1), transparent 50%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-radius: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+
+    .title {
+      font-size: 0.92rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+    }
+
+    .sub {
+      font-size: 0.72rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .badge {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fbbf24;
+      background: rgba(245, 158, 11, 0.12);
+    }
+
+    .badge.is-live {
+      border-color: rgba(16, 185, 129, 0.55);
+      color: var(--emerald-bright);
+      background: rgba(16, 185, 129, 0.14);
+    }
+
+    .radar-card {
+      flex: 1;
+      min-height: 240px;
+      border-radius: 16px;
+      background: var(--card);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      position: relative;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+
+    .radar-grid {
+      position: relative;
+      width: 210px;
+      height: 210px;
+      border-radius: 50%;
+      border: 1px solid rgba(16, 185, 129, 0.28);
+      background:
+        radial-gradient(circle, rgba(16, 185, 129, 0.08) 0%, transparent 70%);
+    }
+
+    .radar-grid::before,
+    .radar-grid::after {
+      content: "";
+      position: absolute;
+      background: rgba(16, 185, 129, 0.2);
+    }
+
+    .radar-grid::before {
+      left: 50%; top: 0; bottom: 0; width: 1px;
+    }
+
+    .radar-grid::after {
+      top: 50%; left: 0; right: 0; height: 1px;
+    }
+
+    .spot-dot {
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: radial-gradient(circle, #f87171 20%, var(--red) 65%, transparent 100%);
+      box-shadow: 0 0 18px var(--red), 0 0 28px rgba(16, 185, 129, 0.5);
+      transform: translate(-50%, -50%);
+      left: 50%;
+      top: 50%;
+      transition: left 0.05s linear, top 0.05s linear;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .metric-box {
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+
+    .metric-label {
+      font-size: 0.65rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .metric-val {
+      margin-top: 4px;
+      font-family: var(--mono);
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: var(--emerald-bright);
+    }
+
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    button {
+      width: 100%;
+      padding: 14px;
+      border-radius: 12px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    .btn-start {
+      background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(6, 95, 70, 0.45));
+      border-color: rgba(16, 185, 129, 0.55);
+      color: #ecfdf5;
+    }
+
+    .btn-calibrate {
+      background: rgba(15, 23, 42, 0.88);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .btn-axis {
+      background: rgba(239, 68, 68, 0.14);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #fecaca;
+      font-size: 0.78rem;
+      padding: 10px;
+    }
+
+    .hint {
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-align: center;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <header class="top-bar">
+    <div>
+      <div class="title">VEINOPTIX GYRO LINK</div>
+      <div class="sub">Phone DeviceOrientation &rarr; 2D Scan Head</div>
+    </div>
+    <span class="badge" id="statusBadge">STANDBY</span>
+  </header>
+
+  <section class="radar-card">
+    <div class="radar-grid">
+      <div class="spot-dot" id="spotDot"></div>
+    </div>
+  </section>
+
+  <section class="metrics">
+    <div class="metric-box">
+      <div class="metric-label">Scan Mövqeyi (X / Y)</div>
+      <div class="metric-val" id="coordReadout">50.0% / 50.0%</div>
+    </div>
+    <div class="metric-box">
+      <div class="metric-label">Giroskop (&beta; / &gamma; / &alpha;)</div>
+      <div class="metric-val" id="angleReadout">0° / 0° / 0°</div>
+    </div>
+  </section>
+
+  <section class="controls">
+    <button type="button" class="btn-start" id="startGyroBtn">
+      GİROSKOPU AKTİVLƏŞDİR (START GYRO)
+    </button>
+    <button type="button" class="btn-calibrate" id="calibrateBtn">
+      MƏRKƏZİ KALİBRƏ ET (SET 50% / 50%)
+    </button>
+    <button type="button" class="btn-axis" id="axisModeBtn">
+      REJİM: TILT (BETA / GAMMA)
+    </button>
+  </section>
+
+  <p class="hint" id="hintText">
+    Telefonu skaner qutusunun üzərinə yerləşdirin və aktivləşdirin. Qutu hərəkət etdikcə əsas klinik ekranda skan sahəsi real vaxtda sürüşəcək.
+  </p>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const statusBadge = document.getElementById("statusBadge");
+      const spotDot = document.getElementById("spotDot");
+      const coordReadout = document.getElementById("coordReadout");
+      const angleReadout = document.getElementById("angleReadout");
+      const startGyroBtn = document.getElementById("startGyroBtn");
+      const calibrateBtn = document.getElementById("calibrateBtn");
+      const axisModeBtn = document.getElementById("axisModeBtn");
+      const hintText = document.getElementById("hintText");
+
+      let active = false;
+      let useYawForX = false;
+      let refAlpha = null;
+      let refBeta = null;
+      let refGamma = null;
+
+      let latestAlpha = 0;
+      let latestBeta = 0;
+      let latestGamma = 0;
+
+      let scanX = 50.0;
+      let scanY = 50.0;
+      let lastSentX = 50.0;
+      let lastSentY = 50.0;
+      let lastSendTs = 0;
+
+      function clamp(val, low, high) {
+        return Math.max(low, Math.min(high, val));
+      }
+
+      function shortestAngleDiff(a, b) {
+        return ((a - b + 540) % 360) - 180;
+      }
+
+      function calibrateZero() {
+        refAlpha = latestAlpha;
+        refBeta = latestBeta;
+        refGamma = latestGamma;
+        scanX = 50.0;
+        scanY = 50.0;
+        spotDot.style.left = "50%";
+        spotDot.style.top = "50%";
+        coordReadout.textContent = "50.0% / 50.0%";
+        fetch("/api/vision/reset", { method: "POST" }).catch(() => {});
+      }
+
+      function onOrientation(event) {
+        if (event.beta === null && event.gamma === null && event.alpha === null) {
+          hintText.textContent =
+            "Brauzer DeviceOrientation sensoruna icazə vermədi (HTTP LAN üzərində bəzi mobil brauzerlər HTTPS və ya chrome://flags tələb edir).";
+          return;
+        }
+
+        latestAlpha = event.alpha || 0;
+        latestBeta = event.beta || 0;
+        latestGamma = event.gamma || 0;
+
+        if (refBeta === null) {
+          refAlpha = latestAlpha;
+          refBeta = latestBeta;
+          refGamma = latestGamma;
+        }
+
+        const dAlpha = shortestAngleDiff(latestAlpha, refAlpha);
+        const dBeta = latestBeta - refBeta;
+        const dGamma = latestGamma - refGamma;
+
+        const rawX = useYawForX
+          ? clamp(50 - dAlpha * 1.6, 0, 100)
+          : clamp(50 + dGamma * 1.8, 0, 100);
+        const rawY = clamp(50 + dBeta * 1.8, 0, 100);
+
+        // Smooth low-pass filter
+        scanX = scanX * 0.65 + rawX * 0.35;
+        scanY = scanY * 0.65 + rawY * 0.35;
+
+        spotDot.style.left = `${scanX.toFixed(1)}%`;
+        spotDot.style.top = `${scanY.toFixed(1)}%`;
+        coordReadout.textContent = `${scanX.toFixed(1)}% / ${scanY.toFixed(1)}%`;
+        angleReadout.textContent = `${latestBeta.toFixed(0)}° / ${latestGamma.toFixed(0)}° / ${latestAlpha.toFixed(0)}°`;
+
+        const now = performance.now();
+        if (active && now - lastSendTs >= 55) {
+          lastSendTs = now;
+          const dx = scanX - lastSentX;
+          const dy = scanY - lastSentY;
+          lastSentX = scanX;
+          lastSentY = scanY;
+
+          fetch("/api/sensor", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              scan_x: Number(scanX.toFixed(2)),
+              scan_y: Number(scanY.toFixed(2)),
+              dx: Number(dx.toFixed(3)),
+              dy: Number(dy.toFixed(3)),
+              alpha: Number(latestAlpha.toFixed(1)),
+              beta: Number(latestBeta.toFixed(1)),
+              gamma: Number(latestGamma.toFixed(1)),
+            }),
+          }).catch(() => {});
+        }
+      }
+
+      async function startGyro() {
+        if (
+          typeof DeviceOrientationEvent !== "undefined" &&
+          typeof DeviceOrientationEvent.requestPermission === "function"
+        ) {
+          try {
+            const perm = await DeviceOrientationEvent.requestPermission();
+            if (perm !== "granted") {
+              hintText.textContent = "Giroskop icazəsi verilmədi.";
+              return;
+            }
+          } catch (err) {
+            hintText.textContent = "Giroskop icazə xətası: " + err.message;
+            return;
+          }
+        }
+
+        if (!active) {
+          window.addEventListener("deviceorientation", onOrientation, true);
+          active = true;
+          statusBadge.textContent = "GYRO ACTIVE";
+          statusBadge.classList.add("is-live");
+          startGyroBtn.textContent = "GİROSKOP AKTİVDİR (BAĞLI)";
+          calibrateZero();
+        }
+      }
+
+      startGyroBtn.addEventListener("click", startGyro);
+      calibrateBtn.addEventListener("click", calibrateZero);
+      axisModeBtn.addEventListener("click", () => {
+        useYawForX = !useYawForX;
+        axisModeBtn.textContent = useYawForX
+          ? "REJİM: YAW PAN (ALPHA / BETA)"
+          : "REJİM: TILT (BETA / GAMMA)";
+        calibrateZero();
+      });
+    })();
+  </script>
+</body>
+</html>

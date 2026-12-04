@@ -6,8 +6,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, request, send_from_directory
+import cv2
+import numpy as np
+from flask import Flask, Response, jsonify, request, send_from_directory
 from flask_cors import CORS
+
+from vision_engine import OpticalVisionEngine
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
@@ -24,6 +28,8 @@ app = Flask(
 )
 CORS(app)
 
+vision_engine = OpticalVisionEngine()
+
 _state_lock = threading.Lock()
 _last_esp32_seen: float | None = None
 
@@ -32,10 +38,11 @@ _device_state: dict[str, Any] = {
     "intensity": 72,
     "depth_mm": 6.5,
     "mode": "clinical_green",
-    "scan_pos": 50,
     "heart_rate": 74,
+    "spo2": 98,
     "voltage": 4.20,
     "current_ma": 340,
+    "led_temp_c": 36.8,
 }
 
 
@@ -58,7 +65,7 @@ def _coerce_bool(value: Any) -> bool:
 
 
 def _recalculate_telemetry(state: dict[str, Any]) -> None:
-    """Compute optical penetration depth (1.2-8.5 mm) and LED drive current."""
+    """Compute optical penetration depth (1.2-8.5 mm), LED current, and LED temperature."""
     intensity = int(_clamp(round(float(state["intensity"])), 0, 100))
     state["intensity"] = intensity
 
@@ -74,9 +81,12 @@ def _recalculate_telemetry(state: dict[str, Any]) -> None:
         current_ma = 0
     state["current_ma"] = current_ma
 
-    # Slight supply sag under 630nm high-power LED load around 4.20V nominal Li-ion
+    # ZK-SJVA-4X Buck-Boost load voltage sag & 630nm LED optical thermal model
     if "voltage_override" not in state:
         state["voltage"] = round(4.25 - (current_ma / 1000.0) * 0.15, 2)
+
+    # 34.4 C ambient/standby -> 36.8 C at 340 mA -> ~37.7 C at 472 mA
+    state["led_temp_c"] = round(34.4 + (current_ma / MAX_LED_CURRENT_MA) * 3.33, 1)
 
 
 def _is_esp32_request(payload: dict[str, Any] | None = None) -> bool:
@@ -101,15 +111,29 @@ def _build_state_response() -> dict[str, Any]:
     esp32_online = (
         _last_esp32_seen is not None and (now - _last_esp32_seen) <= ESP32_TIMEOUT_SEC
     )
+    vision_data = vision_engine.get_telemetry()
     return {
         "laser_active": bool(_device_state["laser_active"]),
         "intensity": int(_device_state["intensity"]),
         "depth_mm": float(_device_state["depth_mm"]),
         "mode": str(_device_state["mode"]),
-        "scan_pos": int(_device_state["scan_pos"]),
+        "scan_pos": int(round(vision_data["scan_y"])),
+        "scan_x": vision_data["scan_x"],
+        "scan_y": vision_data["scan_y"],
+        "dx": vision_data["dx"],
+        "dy": vision_data["dy"],
+        "red_spot_detected": vision_data["red_spot_detected"],
+        "red_spot_x": vision_data["red_spot_x"],
+        "red_spot_y": vision_data["red_spot_y"],
+        "tracking_mode": vision_data["tracking_mode"],
+        "camera_online": vision_data["camera_online"],
+        "gyro_online": vision_data["gyro_online"],
+        "vein_confidence": vision_data["vein_confidence"],
         "heart_rate": int(_device_state["heart_rate"]),
+        "spo2": int(_device_state["spo2"]),
         "voltage": round(float(_device_state["voltage"]), 2),
         "current_ma": int(_device_state["current_ma"]),
+        "led_temp_c": float(_device_state["led_temp_c"]),
         "esp32_online": esp32_online,
     }
 
@@ -121,6 +145,11 @@ with _state_lock:
 @app.get("/")
 def serve_index():
     return send_from_directory(FRONTEND_DIR, "index.html")
+
+
+@app.get("/sensor")
+def serve_sensor():
+    return send_from_directory(FRONTEND_DIR, "sensor.html")
 
 
 @app.get("/static/<path:filename>")
@@ -145,7 +174,8 @@ def update_control():
         return jsonify({"error": "JSON object payload required"}), 400
 
     with _state_lock:
-        if _is_esp32_request(payload):
+        is_esp32 = _is_esp32_request(payload)
+        if is_esp32:
             _last_esp32_seen = time.monotonic()
 
         try:
@@ -162,11 +192,6 @@ def update_control():
                 if not mode_val:
                     return jsonify({"error": "mode must be a non-empty string"}), 400
                 _device_state["mode"] = mode_val
-
-            if "scan_pos" in payload:
-                _device_state["scan_pos"] = int(
-                    _clamp(round(float(payload["scan_pos"])), 0, 100)
-                )
 
             if "heart_rate" in payload:
                 _device_state["heart_rate"] = int(
@@ -188,7 +213,79 @@ def update_control():
         return jsonify(_build_state_response()), 200
 
 
+@app.post("/api/sensor")
+def update_gyro_sensor():
+    """Accept 2D scan coordinates from mounted smartphone DeviceOrientation gyroscope."""
+    payload = request.get_json(silent=True)
+    if payload is None or not isinstance(payload, dict):
+        return jsonify({"error": "JSON object payload required"}), 400
+
+    try:
+        current = vision_engine.get_telemetry()
+        scan_x = float(payload.get("scan_x", current["scan_x"]))
+        scan_y = float(payload.get("scan_y", current["scan_y"]))
+        dx = float(payload.get("dx", scan_x - current["scan_x"]))
+        dy = float(payload.get("dy", scan_y - current["scan_y"]))
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": f"Invalid sensor coordinates: {exc}"}), 400
+
+    vision_engine.set_external_position(
+        scan_x=scan_x,
+        scan_y=scan_y,
+        dx=dx,
+        dy=dy,
+        tracking_mode="gyro",
+    )
+    with _state_lock:
+        return jsonify(_build_state_response()), 200
+
+
+@app.post("/api/vision/reset")
+def reset_vision_origin():
+    vision_engine.reset_origin(50.0, 50.0)
+    with _state_lock:
+        return jsonify(_build_state_response()), 200
+
+
+@app.post("/api/vision/frame")
+def ingest_vision_frame():
+    raw_bytes: bytes | None = None
+    if "frame" in request.files:
+        raw_bytes = request.files["frame"].read()
+    elif request.data:
+        raw_bytes = request.data
+
+    if not raw_bytes:
+        return jsonify({"error": "Empty camera frame payload"}), 400
+
+    buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+    bgr_frame = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if bgr_frame is None:
+        return jsonify({"error": "Could not decode image frame"}), 400
+
+    vision_engine.process_frame(bgr_frame, is_live_camera=True)
+    with _state_lock:
+        return jsonify(_build_state_response()), 200
+
+
+@app.get("/api/vision/vein_map")
+def get_vision_vein_map():
+    png_bytes = vision_engine.get_latest_vein_map_png()
+    if not png_bytes:
+        return Response(status=204)
+    return Response(
+        png_bytes,
+        status=200,
+        mimetype="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 if __name__ == "__main__":
+    vision_engine.start_background_capture()
     host = os.environ.get("VEINOPTIX_HOST", "0.0.0.0")
     port = int(os.environ.get("VEINOPTIX_PORT", "5000"))
-    app.run(host=host, port=port, debug=False, threaded=True)
+    try:
+        app.run(host=host, port=port, debug=False, threaded=True)
+    finally:
+        vision_engine.stop()

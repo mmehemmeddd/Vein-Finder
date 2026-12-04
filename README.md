@@ -1,8 +1,8 @@
-# VeinOptix Pro 630nm — NIR Optical Subcutaneous Vein Scanner
+# VEINOPTIX CLINICAL OS v4.2 — NIR Optical Subcutaneous Vein Scanner
 
 > **Team:** VenoTech  
-> **Arxitektura:** Python Flask REST API + High-DPI HTML5 Canvas Anatomik Damar Simulyasiyası + ESP32 Wi-Fi Aparat İnteqrasiyası  
-> **Qeyd:** Sistemdə heç bir kamera (`webcam` / `OpenCV`) istifadə olunmur; bütün anatomik toxuma və dərialtı venoz şəbəkə real vaxtda procedural olaraq modelləşdirilir.
+> **Arxitektura:** Python Flask + OpenCV (`CLAHE 8x8` + `Frangi/Top-Hat` + Lucas-Kanade Optical Flow & 630nm Red-Spot Centroid Tracking) + High-DPI Clinical Console + Smartphone Gyroscope (`/sensor`) + ESP32 Hardware Integration  
+> **Qeyd:** Skan sahəsinin mövqeyi (`scan_x`, `scan_y`) mouse ilə deyil, yalnız fiziki hərəkət (`GET /sensor` telefon giroskopu və ya `backend/vision_engine.py` optik izləməsi) ilə idarə olunur.
 
 ---
 
@@ -11,72 +11,68 @@
 ```text
 veinoptix-sim-system/
 ├── backend/
-│   ├── server.py                  # Flask REST API + statik fayl serveri
-│   └── requirements.txt           # flask, flask-cors
+│   ├── server.py                  # Flask REST API (/api/state, /api/control, /sensor, /api/vision/*)
+│   ├── vision_engine.py           # Lucas-Kanade Optical Flow + 630nm Centroid + CLAHE/Frangi
+│   └── requirements.txt           # flask, flask-cors, opencv-python, numpy
 ├── frontend/
-│   ├── index.html                 # Tibbi diaqnostika cihazı interfeysi
-│   ├── style.css                  # Qaranlıq laboratoriya + glassmorphism dizayn
-│   └── scanner_sim.js             # Anatomik ön qol, damar şəbəkəsi və 630nm spotlight mühərriki
+│   ├── index.html                 # 100vw x 100vh FDA Class II tipli Klinik Konsol
+│   ├── style.css                  # Tibbi diaqnostika teması + tam ekran düzülüş
+│   ├── scanner_sim.js             # Fotorealistik subdermal görüntü, PPG, TARGET LOCKED, Web Audio
+│   └── sensor.html                # Telefonun DeviceOrientation giroskop linki (GET /sensor)
 ├── esp32_firmware/
-│   └── vein_esp32_wifi.ino        # ESP32 Wi-Fi + potensiometr + düymə + MOSFET PWM firmware
+│   └── vein_esp32.ino             # ESP32 Wi-Fi firmware (GPIO 25/34/26, 100ms telemetriya)
 ├── tests/
-│   └── test_server.py             # Avtomatlaşdırılmış REST API və telemetriya testləri
+│   └── test_server.py             # Avtomatlaşdırılmış API + Computer Vision testləri
 ├── .gitignore
 └── README.md
 ```
 
 ---
 
-## Əsas İmkanlar
+## Əsas Klinik İmkanlar
 
-- **Hiper-Realistik Anatomik Ön Qol (Bilək → Dirsək İçi):**
-  - 3D silindrik işıq-kölgə həcmi, epidermal məsamə teksturası və anatomik bükümlər.
-  - Kubik Bezier əyriləri ilə qurulmuş əsas venalar (**V. Cephalica**, **V. Basilica**, **V. Mediana Cubiti**, **V. Mediana Antebrachii**), dərin əzələ venaları və incə kapilyar şaxələnmələr.
-  - Dərinlik qatları (`1.2 mm – 8.5 mm`): işıq gücü artırıldıqca daha dərindəki nazik damarlar tədricən aydınlaşır.
-  - `74 BPM` ürək ritmi ilə sinxronlaşan nəbz pulsasiyası və venoz qan axını animasiyası.
-- **Yumşaq Kənarlı 630nm Optik Spotlight & 3 Görünüş Rejimi:**
-  1. `clinical_green` — Skan zonasında tündləşmiş fon üzərində parlaq fosforlu yaşıl damarlar.
-  2. `natural_skin` — Real dəri rəngi üzərində 630nm qırmızı LED parıltısı altında tünd mavi-bənövşəyi damar kölgələri.
-  3. `thermal` — Qan axını intensivliyinə uyğun qırmızı–narıncı–sarı istilik xəritəsi.
-- **Tam ESP32 Real Vaxt İdarəsi:**
-  - Hər `200 ms`-dən bir `/api/state` sinxronizasiyası; ESP32 son 4 saniyə ərzində sorğu göndərdikdə interfeys avtomatik `ESP32 HARDWARE: ONLINE` rejiminə keçir.
-
----
-
-## Başlanğıc (Kompüterdə İşə Salma)
-
-1. Asılılıqları quraşdırın:
-   ```bash
-   pip install -r backend/requirements.txt
-   ```
-2. Serveri başladın:
-   ```bash
-   python backend/server.py
-   ```
-3. Brauzerdə açın:
-   ```text
-   http://127.0.0.1:5000
-   ```
+1. **Klinik Konsol (`100vw x 100vh`, F11 Tam Ekran):**
+   - Üst klinik başlıq: `VEINOPTIX CLINICAL OS v4.2`, `OPTICAL HEAD: CALIBRATED`, `630nm / 850nm DUAL-NIR`, `SCAN-ID: #CLN-8042`, canlı saat, `ESP32 TELEMETRY: ACTIVE` və Web Audio səslərini açıb-bağlama düyməsi.
+2. **Fotorealistik Subdermal Görüntü & Avtomatik Venipunktura (`TARGET LOCKED`):**
+   - Təbii epidermal məsamə və işıq sınması teksturası, kənarlarda optik linza vinyeti və Gaussian fokus bulanıqlığı.
+   - *Vena cephalica*, *Vena basilica* və *Vena mediana cubiti* anatomiyası (`1.4–3.8 mm` diametr, `1.5–8.0 mm` dərinlik).
+   - Başlıq `1.5` saniyə sabit qaldıqda ən düz və qalın damar seqmentini kilidləyərək `TARGET LOCKED | Ø X.X mm | DEPTH: Y.Y mm | OPTIMAL ACCESS` nişangahını göstərir.
+3. **Canlı PPG Dalğa Qrafiki (`74 BPM`, `SpO2 / Hb Contrast: 98%`):**
+   - Real vaxtda axan yaşıl Fotopletizmoqram (PPG) dalğası və damarlardakı qan axını pulsasiyası ilə tam sinxronizasiya.
+4. **3 Xəstəxana Skan Rejimi:**
+   - `INVERSE GREEN (Standard Clinical)` (`clinical_green`)
+   - `HIGH-CONTRAST B&W (Deep Vessel)` (`bw_contrast`)
+   - `DUAL-WAVELENGTH OVERLAY` (`dual_overlay`)
+5. **Fiziki Hərəkət (`GET /sensor` + `vision_engine.py`) & Web Audio Siqnalları:**
+   - Mouse hərəkət/klik mövqeyi tam ləğv edilib.
+   - Telefon giroskopu (`http://<SERVER_IP>:5000/sensor`) və ya kamera optik axını (`Lucas-Kanade` + `630nm Red-Spot Centroid`) ilə real vaxtda 2D hərəkət.
+   - Web Audio API klinik "bip" siqnalları (işə düşmə, rejim dəyişmə, `TARGET LOCKED`).
+6. **ZK-SJVA-4X Güc & Optik Termik Monitoru:**
+   - `4.20 V`, dinamik `mA` cərəyanı və `LED Optical Temp: 36.8°C`.
 
 ---
 
-## REST API Endpoint-ləri
+## Başlanğıc
 
-- **`GET /`** — Veb interfeysi (`frontend/index.html`) servis edir.
-- **`GET /api/state`** — Cari cihaz vəziyyətini JSON olaraq qaytarır (`laser_active`, `intensity`, `depth_mm`, `mode`, `scan_pos`, `heart_rate`, `voltage`, `current_ma`, `esp32_online`).
-- **`POST /api/control`** — Veb interfeys və ya ESP32-dən gələn `laser_active`, `intensity`, `mode`, `scan_pos` dəyərlərini yeniləyir; `depth_mm` (`1.2–8.5 mm`) və `current_ma` göstəricilərini avtomatik hesablayır.
+```bash
+pip install -r backend/requirements.txt
+python backend/server.py
+```
+
+- **Klinik Konsol (Brauzerdə `F11` tam ekran):** `http://127.0.0.1:5000`
+- **Telefon Giroskop Linki:** `http://<KOMPÜTERİN_IP_ÜNVANI>:5000/sensor`
 
 ---
 
-## ESP32 Aparat Bağlantısı (`esp32_firmware/vein_esp32_wifi.ino`)
+## ESP32 Aparat Bağlantısı (`esp32_firmware/vein_esp32.ino`)
 
-| ESP32 Pin | Funksiya | İzah |
+| Pin | Funksiya | İzah |
 | :--- | :--- | :--- |
-| **GPIO 25** | PWM Çıxışı | 1W 630nm Qırmızı LED MOSFET/tranzistor sürücüsü (5 kHz, 8-bit) |
-| **GPIO 34** | Analoq Giriş (ADC1) | Potensiometr — həm LED parlaqlığını, həm ekrandakı skan dərinliyini idarə edir |
-| **GPIO 26** | Rəqəmsal Giriş (`INPUT_PULLUP`) | Qısa basış: 3 rejim arasında keçid; 2 san basılı saxlama: Skaner ON/OFF |
+| **GPIO 25** | PWM Çıxışı | 1W 630nm Qırmızı LED MOSFET/tranzistor gücü |
+| **GPIO 34** | Potensiometr (ADC1) | Penetrasiya dərinliyi (`1.2mm - 8.5mm`) və fokus kəskinliyi |
+| **GPIO 26** | Düymə (`INPUT_PULLUP`) | Qısa basış: 3 rejim arasında keçid; 2s basılı saxlama: ON/OFF |
 
-ESP32 kodunu yükləməzdən əvvəl `vein_esp32_wifi.ino` faylındakı `WIFI_SSID`, `WIFI_PASSWORD` və `SERVER_IP` dəyişənlərini öz şəbəkənizə uyğun yeniləyin.
+ESP32 hər **100 ms**-dən bir Wi-Fi üzərindən `/api/control` ünvanına JSON göndərir.
 
 ---
 

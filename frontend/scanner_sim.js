@@ -1,32 +1,48 @@
 /**
- * VeinOptix Pro 630nm - NIR Optical Subcutaneous Vein Scanner Simulation Engine
+ * VEINOPTIX CLINICAL OS v4.2 - Vascular Optical Console Engine
  * Team VenoTech
  *
- * Pure procedural HTML5 High-DPI Canvas anatomical forearm + 630nm optical spotlight
- * & 3-mode subsurface scattering engine. Zero webcam / zero OpenCV dependencies.
+ * - Zero mouse positioning on scan viewport (strictly physical motion: /sensor gyro + CV optical tracking)
+ * - Photorealistic dermal pores, refraction sheen, peripheral Gaussian lens defocus & vignette
+ * - Automatic 1.5s dwell venipuncture TARGET LOCKED analysis
+ * - Live scrolling 74 BPM Photoplethysmogram (PPG) waveform + Web Audio API clinical tones
  */
 (() => {
   "use strict";
 
   const API_STATE_URL = "/api/state";
   const API_CONTROL_URL = "/api/control";
-  const POLL_INTERVAL_MS = 200;
+  const API_RESET_URL = "/api/vision/reset";
+  const API_VEIN_MAP_URL = "/api/vision/vein_map";
+  const POLL_INTERVAL_MS = 180;
+  const TARGET_DWELL_SEC = 1.5;
 
-  // DOM Elements
+  // DOM References
   const canvas = document.getElementById("veinCanvas");
   const ctx = canvas.getContext("2d");
+  const ppgCanvas = document.getElementById("ppgCanvas");
+  const ppgCtx = ppgCanvas.getContext("2d");
   const viewportFrame = document.getElementById("viewportFrame");
 
   const systemStatusPill = document.getElementById("systemStatusPill");
   const systemStatusText = document.getElementById("systemStatusText");
   const esp32StatusPill = document.getElementById("esp32StatusPill");
   const esp32StatusText = document.getElementById("esp32StatusText");
+  const clinicalClock = document.getElementById("clinicalClock");
+
+  const audioToggleBtn = document.getElementById("audioToggleBtn");
+  const audioIconOn = document.getElementById("audioIconOn");
+  const audioIconOff = document.getElementById("audioIconOff");
+  const audioLabel = document.getElementById("audioLabel");
 
   const hudModeChip = document.getElementById("hudModeChip");
   const hudRegionChip = document.getElementById("hudRegionChip");
+  const hudLockChip = document.getElementById("hudLockChip");
+
   const telemetryDepth = document.getElementById("telemetryDepth");
   const telemetryDiameter = document.getElementById("telemetryDiameter");
   const telemetryPulse = document.getElementById("telemetryPulse");
+  const telemetrySpo2 = document.getElementById("telemetrySpo2");
   const pulseBeatDot = document.getElementById("pulseBeatDot");
 
   const modeButtons = Array.from(document.querySelectorAll(".mode-btn"));
@@ -35,101 +51,237 @@
   const depthValueLabel = document.getElementById("depthValueLabel");
   const intensitySourceBadge = document.getElementById("intensitySourceBadge");
 
-  const scanPosSlider = document.getElementById("scanPosSlider");
-  const scanPosValueLabel = document.getElementById("scanPosValueLabel");
-  const scanZoneLabel = document.getElementById("scanZoneLabel");
-  const probeRegionLabel = document.getElementById("probeRegionLabel");
+  const trackingModeBadge = document.getElementById("trackingModeBadge");
+  const scanCoordsLabel = document.getElementById("scanCoordsLabel");
+  const motionVectorLabel = document.getElementById("motionVectorLabel");
+  const sensorLinkStatus = document.getElementById("sensorLinkStatus");
+  const cameraStatusLabel = document.getElementById("cameraStatusLabel");
+  const recenterBtn = document.getElementById("recenterBtn");
 
   const voltageReadout = document.getElementById("voltageReadout");
   const currentReadout = document.getElementById("currentReadout");
+  const ledTempReadout = document.getElementById("ledTempReadout");
   const currentLoadBar = document.getElementById("currentLoadBar");
 
   const laserToggleBtn = document.getElementById("laserToggleBtn");
   const laserToggleText = document.getElementById("laserToggleText");
   const pulseTestBtn = document.getElementById("pulseTestBtn");
 
-  // Authoritative Scanner State
+  // Authoritative Console State
   const state = {
     laser_active: true,
     intensity: 72,
     depth_mm: 6.5,
     mode: "clinical_green",
-    scan_pos: 50,
+    scan_x: 50.0,
+    scan_y: 50.0,
+    dx: 0.0,
+    dy: 0.0,
+    tracking_mode: "standby",
+    camera_online: false,
+    gyro_online: false,
+    vein_confidence: 0.0,
     heart_rate: 74,
+    spo2: 98,
     voltage: 4.2,
     current_ma: 340,
+    led_temp_c: 36.8,
     esp32_online: false,
   };
 
-  // Interactive Pointer, Smooth Beam & Animation State
-  const interaction = {
-    draggingIntensity: false,
-    draggingScanPos: false,
-    pendingControlTimer: null,
-    pointerInside: false,
-    pointerXNorm: 0.5,
-    pointerYNorm: 0.5,
-    followMouse: false,
+  // Smooth Optical Motion & Target Lock State
+  const optical = {
     beamXNorm: 0.5,
     beamYNorm: 0.5,
+    lastStableScanX: 50.0,
+    lastStableScanY: 50.0,
+    dwellSeconds: 0.0,
+    lastFrameSec: null,
+    targetLocked: false,
+    lockedTarget: null, // { x, y, angle, vesselName, diameterMm, depthMm }
+    draggingIntensity: false,
+    pendingControlTimer: null,
     pulseBoostUntil: 0,
-    detectedVeinName: "V. Mediana Cubiti",
-    detectedDiameterMm: 2.4,
-    lastMouseSyncMs: 0,
+    prevRemoteMode: state.mode,
+    prevRemoteLaser: state.laser_active,
   };
 
-  // Offscreen Procedural Skin Pore & Epidermal Texture
+  // Web Audio API Clinical Tone Synthesizer
+  const audio = {
+    ctx: null,
+    enabled: true,
+    unlock() {
+      if (!this.enabled) return null;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!this.ctx) {
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === "suspended") {
+        this.ctx.resume().catch(() => {});
+      }
+      return this.ctx;
+    },
+    tone(freq, startOffsetSec, durationSec, gainPeak = 0.06, type = "sine") {
+      if (!this.enabled) return;
+      const ac = this.unlock();
+      if (!ac || ac.state !== "running") return;
+      const t0 = ac.currentTime + startOffsetSec;
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(gainPeak, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + durationSec);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(t0);
+      osc.stop(t0 + durationSec + 0.015);
+    },
+    playPowerOn() {
+      this.tone(880, 0, 0.075, 0.055, "sine");
+      this.tone(1320, 0.085, 0.11, 0.06, "sine");
+    },
+    playPowerOff() {
+      this.tone(660, 0, 0.075, 0.045, "sine");
+      this.tone(440, 0.085, 0.11, 0.045, "sine");
+    },
+    playModeBeep() {
+      this.tone(1046.5, 0, 0.055, 0.05, "triangle");
+    },
+    playTargetLocked() {
+      this.tone(1480, 0, 0.065, 0.055, "sine");
+      this.tone(1975.5, 0.085, 0.095, 0.06, "sine");
+    },
+  };
+
+  // Unlock AudioContext on first interaction anywhere in console
+  window.addEventListener("pointerdown", () => audio.unlock(), { once: true });
+
+  // Offscreen High-Definition Dermal Texture Tile (512x512)
   const skinTileCanvas = document.createElement("canvas");
-  skinTileCanvas.width = 256;
-  skinTileCanvas.height = 256;
-  buildSkinTextureTile(skinTileCanvas);
+  skinTileCanvas.width = 512;
+  skinTileCanvas.height = 512;
+  buildDermalTextureTile(skinTileCanvas);
 
-  // Offscreen Optical Spotlight Compositing Layer (for true soft-edged optical beam falloff)
-  const opticalLayer = document.createElement("canvas");
-  const optCtx = opticalLayer.getContext("2d");
+  // Separate Epidermal Pore Refraction Overlay Tile (composited ABOVE subdermal veins!)
+  const poreOverlayTile = document.createElement("canvas");
+  poreOverlayTile.width = 512;
+  poreOverlayTile.height = 512;
+  buildEpidermalRefractionTile(poreOverlayTile);
 
-  // Build Anatomical Vascular Tree (Normalized Forearm Space: u in [-1, 1], v in [0, 1])
-  // v = 0.0 -> proximal elbow crease (dirsək içi), v = 1.0 -> distal wrist (bilək)
+  // Offscreen Optical Focus Layers (Sharp Focal Center + Defocused Gaussian Blur Edge Ring)
+  const sharpLayer = document.createElement("canvas");
+  const sharpCtx = sharpLayer.getContext("2d");
+  const blurLayer = document.createElement("canvas");
+  const blurCtx = blurLayer.getContext("2d");
+
+  // Live Camera CLAHE + Frangi Vein Shadow Image Cache
+  const liveVeinMapImg = new Image();
+  let liveVeinMapReady = false;
+  let lastVeinMapFetchMs = 0;
+  liveVeinMapImg.onload = () => {
+    liveVeinMapReady = true;
+  };
+
+  // PPG Rolling Oscilloscope Buffer
+  const ppgState = {
+    buffer: new Float32Array(260),
+    cursor: 0,
+    lastSampleMs: 0,
+  };
+
+  // Anatomical Vascular Network (1.4 - 3.8 mm widths, 1.5 - 8.0 mm depths)
   const vessels = buildAnatomicalVascularNetwork();
 
-  function buildSkinTextureTile(tile) {
+  function buildDermalTextureTile(tile) {
     const tctx = tile.getContext("2d");
     const w = tile.width;
     const h = tile.height;
     tctx.clearRect(0, 0, w, h);
 
-    let seed = 63094;
+    let seed = 80421;
     const rand = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
       return seed / 4294967296;
     };
 
-    // Fine epidermal pores & dermal micro-cells
-    for (let i = 0; i < 1400; i++) {
+    // Subtle dermal melanin & capillary warmth patches
+    for (let i = 0; i < 65; i++) {
       const x = rand() * w;
       const y = rand() * h;
-      const r = 0.4 + rand() * 1.1;
-      const dark = rand() > 0.45;
-      tctx.fillStyle = dark
-        ? `rgba(45, 22, 14, ${0.03 + rand() * 0.06})`
-        : `rgba(255, 224, 200, ${0.02 + rand() * 0.04})`;
+      const r = 18 + rand() * 46;
+      const warm = rand() > 0.45;
+      const g = tctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(
+        0,
+        warm ? "rgba(195, 118, 96, 0.055)" : "rgba(118, 76, 56, 0.045)"
+      );
+      g.addColorStop(1, "rgba(0, 0, 0, 0)");
+      tctx.fillStyle = g;
       tctx.beginPath();
       tctx.arc(x, y, r, 0, Math.PI * 2);
       tctx.fill();
     }
 
-    // Subtle Langer's skin tension micro-lines
-    tctx.strokeStyle = "rgba(70, 38, 25, 0.045)";
-    tctx.lineWidth = 0.7;
-    for (let i = 0; i < 120; i++) {
+    // Langer's skin tension micro-facets (polygonal epidermal mesh)
+    tctx.lineWidth = 0.65;
+    for (let i = 0; i < 380; i++) {
       const x = rand() * w;
       const y = rand() * h;
-      const len = 8 + rand() * 18;
-      const tilt = (rand() - 0.5) * 3;
+      const len = 10 + rand() * 24;
+      const ang = (rand() > 0.5 ? 0.22 : -0.22) + (rand() - 0.5) * 0.25;
+      tctx.strokeStyle = `rgba(62, 32, 20, ${0.025 + rand() * 0.04})`;
       tctx.beginPath();
       tctx.moveTo(x, y);
-      tctx.lineTo(x + len, y + tilt);
+      tctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
       tctx.stroke();
+    }
+
+    // Clustered follicular pores with micro-shadow pit + specular rim
+    for (let i = 0; i < 2400; i++) {
+      const x = rand() * w;
+      const y = rand() * h;
+      const r = 0.45 + rand() * 1.05;
+      tctx.fillStyle = `rgba(48, 22, 14, ${0.045 + rand() * 0.065})`;
+      tctx.beginPath();
+      tctx.arc(x, y, r, 0, Math.PI * 2);
+      tctx.fill();
+
+      // Subtle oblique light refraction highlight beside pore
+      tctx.fillStyle = `rgba(255, 228, 208, ${0.03 + rand() * 0.045})`;
+      tctx.beginPath();
+      tctx.arc(x + 0.6, y + 0.6, r * 0.62, 0, Math.PI * 2);
+      tctx.fill();
+    }
+  }
+
+  function buildEpidermalRefractionTile(tile) {
+    const tctx = tile.getContext("2d");
+    const w = tile.width;
+    const h = tile.height;
+    tctx.clearRect(0, 0, w, h);
+
+    let seed = 42917;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    // Ultra-fine surface pores & micro-specular glints rendered ON TOP of subdermal veins
+    for (let i = 0; i < 1900; i++) {
+      const x = rand() * w;
+      const y = rand() * h;
+      const r = 0.35 + rand() * 0.8;
+      if (rand() > 0.35) {
+        tctx.fillStyle = `rgba(255, 240, 226, ${0.025 + rand() * 0.04})`;
+      } else {
+        tctx.fillStyle = `rgba(18, 10, 6, ${0.03 + rand() * 0.05})`;
+      }
+      tctx.beginPath();
+      tctx.arc(x, y, r, 0, Math.PI * 2);
+      tctx.fill();
     }
   }
 
@@ -143,7 +295,7 @@
     };
   }
 
-  function sampleBezierChain(segments, samplesPerSegment = 18) {
+  function sampleBezierChain(segments, samplesPerSegment = 20) {
     const pts = [];
     for (let s = 0; s < segments.length; s++) {
       const [p0, p1, p2, p3] = segments[s];
@@ -157,7 +309,6 @@
 
   function buildAnatomicalVascularNetwork() {
     const list = [];
-
     const addVessel = ({
       id,
       name,
@@ -166,7 +317,7 @@
       diameterMm,
       segments,
       flowPhase = 0,
-      samples = 18,
+      samples = 20,
     }) => {
       list.push({
         id,
@@ -179,62 +330,62 @@
       });
     };
 
-    // 1. CEPHALIC VEIN (Sefalik Vena)
+    // Vena cephalica (lateral trunk)
     addVessel({
       id: "cephalic_main",
-      name: "V. Cephalica",
+      name: "Vena cephalica",
       layer: "trunk",
-      depthMm: 2.1,
+      depthMm: 2.2,
       diameterMm: 3.1,
-      flowPhase: 0.1,
+      flowPhase: 0.12,
       segments: [
         [
           { u: -0.44, v: 0.96 },
-          { u: -0.49, v: 0.80 },
+          { u: -0.50, v: 0.80 },
           { u: -0.46, v: 0.64 },
-          { u: -0.43, v: 0.50 },
+          { u: -0.43, v: 0.49 },
         ],
         [
-          { u: -0.43, v: 0.50 },
-          { u: -0.40, v: 0.36 },
-          { u: -0.44, v: 0.22 },
+          { u: -0.43, v: 0.49 },
+          { u: -0.39, v: 0.34 },
+          { u: -0.44, v: 0.21 },
           { u: -0.48, v: 0.04 },
         ],
       ],
     });
 
-    // 2. BASILIC VEIN (Bazilik Vena)
+    // Vena basilica (medial trunk)
     addVessel({
       id: "basilic_main",
-      name: "V. Basilica",
+      name: "Vena basilica",
       layer: "trunk",
-      depthMm: 2.9,
+      depthMm: 3.0,
       diameterMm: 2.9,
-      flowPhase: 0.45,
+      flowPhase: 0.44,
       segments: [
         [
           { u: 0.43, v: 0.96 },
           { u: 0.47, v: 0.78 },
-          { u: 0.44, v: 0.62 },
+          { u: 0.44, v: 0.61 },
           { u: 0.41, v: 0.46 },
         ],
         [
           { u: 0.41, v: 0.46 },
-          { u: 0.38, v: 0.32 },
-          { u: 0.43, v: 0.18 },
+          { u: 0.37, v: 0.31 },
+          { u: 0.43, v: 0.17 },
           { u: 0.46, v: 0.04 },
         ],
       ],
     });
 
-    // 3. MEDIAN CUBITAL VEIN (Median Kubital Vena)
+    // Vena mediana cubiti (diagonal cubital fossa venipuncture trunk)
     addVessel({
       id: "median_cubital",
-      name: "V. Mediana Cubiti",
+      name: "Vena mediana cubiti",
       layer: "trunk",
       depthMm: 1.7,
-      diameterMm: 3.6,
-      flowPhase: 0.25,
+      diameterMm: 3.8,
+      flowPhase: 0.27,
       segments: [
         [
           { u: -0.45, v: 0.26 },
@@ -245,38 +396,38 @@
       ],
     });
 
-    // 4. MEDIAN ANTEBRACHIAL VEIN (Orta Ön Qol Venası)
+    // Vena mediana antebrachii (central forearm trunk)
     addVessel({
       id: "median_antebrachial",
-      name: "V. Mediana Antebrachii",
+      name: "Vena mediana antebrachii",
       layer: "trunk",
-      depthMm: 3.6,
-      diameterMm: 2.4,
-      flowPhase: 0.7,
+      depthMm: 3.1,
+      diameterMm: 2.6,
+      flowPhase: 0.68,
       segments: [
         [
           { u: 0.02, v: 0.96 },
-          { u: -0.06, v: 0.80 },
+          { u: -0.05, v: 0.80 },
           { u: 0.05, v: 0.64 },
-          { u: -0.02, v: 0.48 },
+          { u: -0.01, v: 0.48 },
         ],
         [
-          { u: -0.02, v: 0.48 },
-          { u: -0.08, v: 0.35 },
-          { u: -0.02, v: 0.25 },
-          { u: 0.08, v: 0.18 },
+          { u: -0.01, v: 0.48 },
+          { u: -0.06, v: 0.35 },
+          { u: -0.01, v: 0.24 },
+          { u: 0.09, v: 0.17 },
         ],
       ],
     });
 
-    // 5. ACCESSORY & DEEP VENOUS BRANCHES
+    // Mid & Deep tributaries
     addVessel({
       id: "accessory_cephalic",
-      name: "V. Cephalica Accessoria",
+      name: "V. cephalica accessoria",
       layer: "branch",
-      depthMm: 4.4,
-      diameterMm: 2.0,
-      flowPhase: 0.3,
+      depthMm: 4.3,
+      diameterMm: 2.1,
+      flowPhase: 0.33,
       segments: [
         [
           { u: -0.24, v: 0.92 },
@@ -295,15 +446,15 @@
 
     addVessel({
       id: "median_basilic_branch",
-      name: "V. Mediana Basilica",
+      name: "V. mediana basilica",
       layer: "branch",
-      depthMm: 3.9,
-      diameterMm: 2.2,
-      flowPhase: 0.55,
+      depthMm: 3.8,
+      diameterMm: 2.3,
+      flowPhase: 0.56,
       segments: [
         [
-          { u: -0.02, v: 0.48 },
-          { u: 0.12, v: 0.40 },
+          { u: -0.01, v: 0.48 },
+          { u: 0.13, v: 0.40 },
           { u: 0.26, v: 0.33 },
           { u: 0.40, v: 0.28 },
         ],
@@ -312,10 +463,10 @@
 
     addVessel({
       id: "deep_radial_plexus",
-      name: "V. Radialis Profunda",
+      name: "V. radialis profunda",
       layer: "branch",
-      depthMm: 6.2,
-      diameterMm: 2.1,
+      depthMm: 6.1,
+      diameterMm: 2.0,
       flowPhase: 0.82,
       segments: [
         [
@@ -335,11 +486,11 @@
 
     addVessel({
       id: "deep_ulnar_plexus",
-      name: "V. Ulnaris Profunda",
+      name: "V. ulnaris profunda",
       layer: "branch",
-      depthMm: 6.9,
+      depthMm: 6.8,
       diameterMm: 1.9,
-      flowPhase: 0.18,
+      flowPhase: 0.19,
       segments: [
         [
           { u: 0.28, v: 0.93 },
@@ -358,11 +509,11 @@
 
     addVessel({
       id: "deep_interosseous",
-      name: "V. Interossea Anterior",
+      name: "V. interossea anterior",
       layer: "branch",
       depthMm: 7.7,
       diameterMm: 1.7,
-      flowPhase: 0.62,
+      flowPhase: 0.64,
       segments: [
         [
           { u: 0.06, v: 0.88 },
@@ -374,24 +525,22 @@
     });
 
     const capillarySpecs = [
-      { d: 2.3, dia: 1.1, p: [{ u: -0.43, v: 0.68 }, { u: -0.32, v: 0.64 }, { u: -0.22, v: 0.60 }, { u: -0.12, v: 0.54 }] },
-      { d: 2.6, dia: 1.0, p: [{ u: 0.42, v: 0.71 }, { u: 0.30, v: 0.67 }, { u: 0.20, v: 0.62 }, { u: 0.09, v: 0.58 }] },
-      { d: 3.1, dia: 1.2, p: [{ u: -0.41, v: 0.39 }, { u: -0.29, v: 0.43 }, { u: -0.16, v: 0.38 }, { u: -0.06, v: 0.41 }] },
-      { d: 4.1, dia: 1.0, p: [{ u: 0.01, v: 0.78 }, { u: 0.14, v: 0.74 }, { u: 0.24, v: 0.80 }, { u: 0.34, v: 0.75 }] },
-      { d: 4.8, dia: 1.1, p: [{ u: -0.03, v: 0.62 }, { u: -0.16, v: 0.58 }, { u: -0.26, v: 0.65 }, { u: -0.35, v: 0.61 }] },
-      { d: 5.3, dia: 0.9, p: [{ u: 0.41, v: 0.52 }, { u: 0.28, v: 0.49 }, { u: 0.19, v: 0.53 }, { u: 0.11, v: 0.46 }] },
-      { d: 5.8, dia: 1.0, p: [{ u: -0.27, v: 0.86 }, { u: -0.14, v: 0.83 }, { u: -0.04, v: 0.87 }, { u: 0.06, v: 0.82 }] },
-      { d: 6.4, dia: 0.9, p: [{ u: -0.36, v: 0.21 }, { u: -0.25, v: 0.15 }, { u: -0.12, v: 0.13 }, { u: -0.03, v: 0.08 }] },
-      { d: 7.1, dia: 0.85, p: [{ u: 0.19, v: 0.26 }, { u: 0.28, v: 0.21 }, { u: 0.36, v: 0.24 }, { u: 0.43, v: 0.19 }] },
-      { d: 7.5, dia: 0.8, p: [{ u: -0.18, v: 0.44 }, { u: -0.09, v: 0.39 }, { u: 0.06, v: 0.36 }, { u: 0.18, v: 0.33 }] },
-      { d: 5.0, dia: 1.0, p: [{ u: -0.47, v: 0.86 }, { u: -0.37, v: 0.84 }, { u: -0.30, v: 0.88 }, { u: -0.22, v: 0.84 }] },
-      { d: 3.4, dia: 1.1, p: [{ u: 0.24, v: 0.15 }, { u: 0.15, v: 0.11 }, { u: 0.05, v: 0.12 }, { u: -0.04, v: 0.07 }] },
+      { d: 2.1, dia: 1.5, p: [{ u: -0.43, v: 0.68 }, { u: -0.32, v: 0.64 }, { u: -0.22, v: 0.60 }, { u: -0.12, v: 0.54 }] },
+      { d: 2.6, dia: 1.4, p: [{ u: 0.42, v: 0.71 }, { u: 0.30, v: 0.67 }, { u: 0.20, v: 0.62 }, { u: 0.09, v: 0.58 }] },
+      { d: 3.1, dia: 1.5, p: [{ u: -0.41, v: 0.39 }, { u: -0.29, v: 0.43 }, { u: -0.16, v: 0.38 }, { u: -0.06, v: 0.41 }] },
+      { d: 4.1, dia: 1.4, p: [{ u: 0.01, v: 0.78 }, { u: 0.14, v: 0.74 }, { u: 0.24, v: 0.80 }, { u: 0.34, v: 0.75 }] },
+      { d: 4.9, dia: 1.4, p: [{ u: -0.03, v: 0.62 }, { u: -0.16, v: 0.58 }, { u: -0.26, v: 0.65 }, { u: -0.35, v: 0.61 }] },
+      { d: 5.4, dia: 1.4, p: [{ u: 0.41, v: 0.52 }, { u: 0.28, v: 0.49 }, { u: 0.19, v: 0.53 }, { u: 0.11, v: 0.46 }] },
+      { d: 5.9, dia: 1.4, p: [{ u: -0.27, v: 0.86 }, { u: -0.14, v: 0.83 }, { u: -0.04, v: 0.87 }, { u: 0.06, v: 0.82 }] },
+      { d: 6.5, dia: 1.4, p: [{ u: -0.36, v: 0.21 }, { u: -0.25, v: 0.15 }, { u: -0.12, v: 0.13 }, { u: -0.03, v: 0.08 }] },
+      { d: 7.2, dia: 1.4, p: [{ u: 0.19, v: 0.26 }, { u: 0.28, v: 0.21 }, { u: 0.36, v: 0.24 }, { u: 0.43, v: 0.19 }] },
+      { d: 7.8, dia: 1.4, p: [{ u: -0.18, v: 0.44 }, { u: -0.09, v: 0.39 }, { u: 0.06, v: 0.36 }, { u: 0.18, v: 0.33 }] },
     ];
 
     capillarySpecs.forEach((spec, idx) => {
       addVessel({
-        id: `capillary_${idx + 1}`,
-        name: "Venula Subdermalis",
+        id: `venule_${idx + 1}`,
+        name: "Venula subdermalis",
         layer: "capillary",
         depthMm: spec.d,
         diameterMm: spec.dia,
@@ -422,10 +571,10 @@
 
   function getForearmGeometry(w, h) {
     const centerX = w * 0.5;
-    const topY = h * 0.08;
-    const bottomY = h * 0.90;
+    const topY = h * 0.07;
+    const bottomY = h * 0.87;
     const armLen = bottomY - topY;
-    const maxHalfW = Math.min(w * 0.30, armLen * 0.38);
+    const maxHalfW = Math.min(w * 0.31, armLen * 0.40);
 
     const toPixel = (u, v) => {
       const halfW = maxHalfW * forearmHalfWidthAt(v);
@@ -441,14 +590,12 @@
   function traceForearmPath(targetCtx, geom) {
     const steps = 40;
     targetCtx.beginPath();
-
     for (let i = 0; i <= steps; i++) {
       const v = i / steps;
       const p = geom.toPixel(-1, v);
       if (i === 0) targetCtx.moveTo(p.x, p.y);
       else targetCtx.lineTo(p.x, p.y);
     }
-
     const wristRight = geom.toPixel(1, 1);
     const wristMid = geom.toPixel(0, 1.025);
     targetCtx.quadraticCurveTo(wristMid.x, wristMid.y, wristRight.x, wristRight.y);
@@ -458,7 +605,6 @@
       const p = geom.toPixel(1, v);
       targetCtx.lineTo(p.x, p.y);
     }
-
     const elbowMid = geom.toPixel(0, -0.03);
     const elbowLeft = geom.toPixel(-1, 0);
     targetCtx.quadraticCurveTo(elbowMid.x, elbowMid.y, elbowLeft.x, elbowLeft.y);
@@ -466,8 +612,8 @@
   }
 
   function cardiacPulseWave(phase) {
-    const systolic = Math.exp(-Math.pow((phase - 0.18) / 0.095, 2));
-    const diastolic = 0.42 * Math.exp(-Math.pow((phase - 0.44) / 0.14, 2));
+    const systolic = Math.exp(-Math.pow((phase - 0.17) / 0.085, 2));
+    const diastolic = 0.46 * Math.exp(-Math.pow((phase - 0.43) / 0.135, 2));
     return clamp(systolic + diastolic, 0, 1);
   }
 
@@ -484,52 +630,39 @@
     targetCtx.lineTo(last.x, last.y);
   }
 
+  function normalizeMode(rawMode) {
+    if (rawMode === "bw_contrast" || rawMode === "high_contrast_bw") return "bw_contrast";
+    if (rawMode === "dual_overlay" || rawMode === "natural_skin") return "dual_overlay";
+    if (rawMode === "thermal") return "thermal";
+    return "clinical_green";
+  }
+
   function renderForearmBase(w, h, geom) {
-    // Dark lab background
     const bgGrad = ctx.createRadialGradient(
       geom.centerX,
-      h * 0.48,
+      h * 0.46,
       20,
       geom.centerX,
-      h * 0.48,
+      h * 0.46,
       Math.max(w, h) * 0.72
     );
-    bgGrad.addColorStop(0, "#0b1322");
-    bgGrad.addColorStop(0.6, "#060b14");
-    bgGrad.addColorStop(1, "#03050a");
+    bgGrad.addColorStop(0, "#08101c");
+    bgGrad.addColorStop(0.65, "#040810");
+    bgGrad.addColorStop(1, "#020408");
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle diagnostic calibration grid
-    ctx.save();
-    ctx.strokeStyle = "rgba(16, 185, 129, 0.045)";
-    ctx.lineWidth = 1;
-    const step = 32;
-    for (let x = (w * 0.5) % step; x < w; x += step) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-    for (let y = (h * 0.5) % step; y < h; y += step) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // Soft shadow under anatomical forearm
+    // Soft shadow behind forearm
     ctx.save();
     traceForearmPath(ctx, geom);
-    ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
-    ctx.shadowBlur = 38;
-    ctx.shadowOffsetY = 12;
-    ctx.fillStyle = "#120c09";
+    ctx.shadowColor = "rgba(0, 0, 0, 0.92)";
+    ctx.shadowBlur = 42;
+    ctx.shadowOffsetY = 14;
+    ctx.fillStyle = "#100a08";
     ctx.fill();
     ctx.restore();
 
-    // Natural skin rendering (clipped to forearm silhouette)
+    // Realistic skin shading clipped to anatomical forearm
     ctx.save();
     traceForearmPath(ctx, geom);
     ctx.clip();
@@ -540,37 +673,41 @@
       geom.centerX + geom.maxHalfW,
       0
     );
-    skinCyl.addColorStop(0.0, "#4e3024");
-    skinCyl.addColorStop(0.14, "#8a5c47");
-    skinCyl.addColorStop(0.36, "#c9957a");
+    skinCyl.addColorStop(0.0, "#43281d");
+    skinCyl.addColorStop(0.14, "#855742");
+    skinCyl.addColorStop(0.36, "#c79377");
     skinCyl.addColorStop(0.52, "#dbb098");
-    skinCyl.addColorStop(0.72, "#be876d");
-    skinCyl.addColorStop(0.90, "#7c4e3b");
-    skinCyl.addColorStop(1.0, "#43281d");
+    skinCyl.addColorStop(0.74, "#bd856b");
+    skinCyl.addColorStop(0.90, "#754937");
+    skinCyl.addColorStop(1.0, "#3b2218");
     ctx.fillStyle = skinCyl;
     ctx.fillRect(0, 0, w, h);
 
-    const longGrad = ctx.createLinearGradient(0, geom.topY, 0, geom.bottomY);
-    longGrad.addColorStop(0.0, "rgba(235, 185, 165, 0.14)");
-    longGrad.addColorStop(0.35, "rgba(255, 226, 206, 0.08)");
-    longGrad.addColorStop(0.85, "rgba(180, 126, 102, 0.12)");
-    longGrad.addColorStop(1.0, "rgba(92, 54, 42, 0.24)");
-    ctx.fillStyle = longGrad;
+    // Anisotropic subsurface skin light refraction sheen
+    const sheen = ctx.createLinearGradient(
+      geom.centerX - geom.maxHalfW * 0.35,
+      geom.topY,
+      geom.centerX + geom.maxHalfW * 0.25,
+      geom.bottomY
+    );
+    sheen.addColorStop(0.0, "rgba(255, 232, 214, 0.14)");
+    sheen.addColorStop(0.45, "rgba(255, 226, 208, 0.08)");
+    sheen.addColorStop(1.0, "rgba(110, 62, 46, 0.20)");
+    ctx.fillStyle = sheen;
     ctx.fillRect(0, 0, w, h);
 
-    // Cubital fossa crease
+    // Cubital fossa and wrist flexor creases
     const creaseY = geom.topY + geom.armLen * 0.13;
-    ctx.strokeStyle = "rgba(72, 36, 26, 0.26)";
+    ctx.strokeStyle = "rgba(68, 34, 24, 0.25)";
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.moveTo(geom.centerX - geom.maxHalfW * 0.72, creaseY - 6);
     ctx.quadraticCurveTo(geom.centerX, creaseY + 12, geom.centerX + geom.maxHalfW * 0.72, creaseY - 5);
     ctx.stroke();
 
-    // Distal wrist creases
     for (let c = 0; c < 2; c++) {
-      const wy = geom.topY + geom.armLen * (0.91 + c * 0.025);
-      ctx.strokeStyle = `rgba(68, 34, 24, ${0.22 - c * 0.06})`;
+      const wy = geom.topY + geom.armLen * (0.91 + c * 0.024);
+      ctx.strokeStyle = `rgba(62, 30, 22, ${0.22 - c * 0.06})`;
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.moveTo(geom.centerX - geom.maxHalfW * 0.45, wy);
@@ -578,7 +715,6 @@
       ctx.stroke();
     }
 
-    // Epidermal skin pore texture
     const pattern = ctx.createPattern(skinTileCanvas, "repeat");
     if (pattern) {
       ctx.fillStyle = pattern;
@@ -587,281 +723,213 @@
 
     ctx.restore();
 
-    // Subtle anatomical rim highlight
     ctx.save();
     traceForearmPath(ctx, geom);
-    ctx.strokeStyle = "rgba(248, 214, 194, 0.18)";
-    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = "rgba(248, 214, 194, 0.16)";
+    ctx.lineWidth = 1.2;
     ctx.stroke();
     ctx.restore();
   }
 
-  function normalizeMode(rawMode) {
-    if (rawMode === "nir_thermal" || rawMode === "thermal") return "thermal";
-    if (rawMode === "natural_skin") return "natural_skin";
-    return "clinical_green";
-  }
+  /**
+   * Renders subdermal veins into a target optical buffer (sharp or defocused edge pass)
+   */
+  function drawOpticalSceneToBuffer(
+    targetCtx,
+    w,
+    h,
+    dpr,
+    geom,
+    beamX,
+    beamY,
+    beamRadius,
+    mode,
+    intensityNorm,
+    activeDepthMm,
+    pulseWave,
+    beatsPerSec,
+    nowSec,
+    extraBlurPx
+  ) {
+    targetCtx.save();
+    targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+    targetCtx.clearRect(0, 0, w * dpr, h * dpr);
+    targetCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  function renderOpticalSpotlight(w, h, dpr, geom, nowSec) {
-    const scanNorm = clamp(state.scan_pos / 100, 0, 1);
+    traceForearmPath(targetCtx, geom);
+    targetCtx.clip();
 
-    // Target spotlight center: follows mouse over forearm, otherwise centers along Probe Position axis
-    const sliderYNorm = (geom.topY + (0.10 + scanNorm * 0.80) * geom.armLen) / h;
-    const targetXNorm = interaction.followMouse ? interaction.pointerXNorm : 0.5;
-    const targetYNorm = interaction.followMouse ? interaction.pointerYNorm : sliderYNorm;
-
-    // Smooth optical head glide
-    interaction.beamXNorm += (targetXNorm - interaction.beamXNorm) * 0.24;
-    interaction.beamYNorm += (targetYNorm - interaction.beamYNorm) * 0.24;
-
-    const beamX = interaction.beamXNorm * w;
-    const beamY = interaction.beamYNorm * h;
-    const intensityNorm = clamp(state.intensity / 100, 0, 1);
-    const beamRadius =
-      Math.max(115, Math.min(geom.maxHalfW * 1.32, geom.armLen * 0.29)) *
-      (0.86 + intensityNorm * 0.18);
-
-    // Cardiac pulse wave (74 BPM)
-    const bpm = clamp(state.heart_rate || 74, 35, 200);
-    const beatsPerSec = bpm / 60;
-    const beatCycle = (nowSec * beatsPerSec) % 1;
-    const pulseWave = cardiacPulseWave(beatCycle);
-    const isTestPulse = nowSec < interaction.pulseBoostUntil;
-    const pulseMultiplier = isTestPulse ? 1.9 : 1.0;
-
-    if (state.laser_active && beatCycle < 0.22) {
-      pulseBeatDot.classList.add("is-beating");
-    } else {
-      pulseBeatDot.classList.remove("is-beating");
-    }
-
-    // Update anatomical region HUD
-    const activeVNorm = clamp((beamY - geom.topY) / geom.armLen, 0, 1);
-    const regionLabel = getAnatomicalRegionLabel(activeVNorm);
-    hudRegionChip.textContent = `REGION: ${regionLabel.upper}`;
-    probeRegionLabel.textContent = regionLabel.short;
-    scanZoneLabel.textContent = regionLabel.en;
-
-    // Scanner OFF: only show natural arm, completely hide vein map!
-    if (!state.laser_active) {
-      telemetryDiameter.textContent = "-- mm";
-      return;
-    }
-
-    const activeDepthMm = clamp(state.depth_mm || 1.2 + intensityNorm * 7.3, 1.2, 8.5);
-    const mode = normalizeMode(state.mode);
-    const brightnessGain = 0.35 + intensityNorm * 0.65;
-
-    // Sync offscreen spotlight layer size with main canvas
-    const targetPixW = canvas.width;
-    const targetPixH = canvas.height;
-    if (opticalLayer.width !== targetPixW || opticalLayer.height !== targetPixH) {
-      opticalLayer.width = targetPixW;
-      opticalLayer.height = targetPixH;
-    }
-
-    optCtx.save();
-    optCtx.setTransform(1, 0, 0, 1, 0, 0);
-    optCtx.clearRect(0, 0, targetPixW, targetPixH);
-    optCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // Clip optical layer inside forearm contour
-    traceForearmPath(optCtx, geom);
-    optCtx.clip();
-
-    // 1) Mode-specific Optical Skin Backdrop inside scan zone
+    // 1) Optical Lens Interior Background per Hospital Mode
     if (mode === "clinical_green") {
-      // Skin darkens inside the scan zone for crisp phosphor green vein contrast
-      const greenBg = optCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, beamRadius);
-      greenBg.addColorStop(0, `rgba(6, 38, 25, ${(0.70 + intensityNorm * 0.24).toFixed(3)})`);
-      greenBg.addColorStop(0.68, "rgba(3, 18, 13, 0.86)");
-      greenBg.addColorStop(1, "rgba(2, 10, 8, 0.92)");
-      optCtx.fillStyle = greenBg;
-      optCtx.fillRect(0, 0, w, h);
-    } else if (mode === "natural_skin") {
-      // Natural skin stays visible; warm 630nm 1W red LED subsurface scattering glow
-      const redScatter = optCtx.createRadialGradient(beamX, beamY, 6, beamX, beamY, beamRadius);
-      redScatter.addColorStop(0, `rgba(239, 68, 68, ${(0.10 + intensityNorm * 0.26).toFixed(3)})`);
-      redScatter.addColorStop(0.55, `rgba(220, 38, 38, ${(0.07 + intensityNorm * 0.16).toFixed(3)})`);
-      redScatter.addColorStop(1, "rgba(127, 29, 29, 0.04)");
-      optCtx.fillStyle = redScatter;
-      optCtx.fillRect(0, 0, w, h);
+      const gBg = targetCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, beamRadius);
+      gBg.addColorStop(0, `rgba(5, 36, 24, ${(0.76 + intensityNorm * 0.18).toFixed(3)})`);
+      gBg.addColorStop(0.68, "rgba(3, 18, 13, 0.90)");
+      gBg.addColorStop(1, "rgba(2, 9, 7, 0.96)");
+      targetCtx.fillStyle = gBg;
+      targetCtx.fillRect(0, 0, w, h);
+    } else if (mode === "bw_contrast") {
+      // X-ray / Ultrasound monochrome high-contrast floor
+      const bwBg = targetCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, beamRadius);
+      bwBg.addColorStop(0, "rgba(18, 22, 28, 0.90)");
+      bwBg.addColorStop(0.68, "rgba(10, 13, 17, 0.94)");
+      bwBg.addColorStop(1, "rgba(4, 6, 8, 0.97)");
+      targetCtx.fillStyle = bwBg;
+      targetCtx.fillRect(0, 0, w, h);
+    } else if (mode === "thermal") {
+      const thBg = targetCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, beamRadius);
+      thBg.addColorStop(0, "rgba(18, 14, 52, 0.88)");
+      thBg.addColorStop(1, "rgba(6, 8, 22, 0.94)");
+      targetCtx.fillStyle = thBg;
+      targetCtx.fillRect(0, 0, w, h);
     } else {
-      // thermal: cool dark epidermal thermal floor so red-orange-yellow blood flow pops
-      const thermalBg = optCtx.createRadialGradient(beamX, beamY, 8, beamX, beamY, beamRadius);
-      thermalBg.addColorStop(0, `rgba(22, 16, 60, ${(0.76 + intensityNorm * 0.16).toFixed(3)})`);
-      thermalBg.addColorStop(0.65, "rgba(10, 11, 34, 0.90)");
-      thermalBg.addColorStop(1, "rgba(6, 8, 24, 0.92)");
-      optCtx.fillStyle = thermalBg;
-      optCtx.fillRect(0, 0, w, h);
+      // DUAL-WAVELENGTH OVERLAY: Keep real skin tone, illuminate with 630nm subsurface red glow
+      const dualBg = targetCtx.createRadialGradient(beamX, beamY, 6, beamX, beamY, beamRadius);
+      dualBg.addColorStop(0, `rgba(239, 68, 68, ${(0.09 + intensityNorm * 0.22).toFixed(3)})`);
+      dualBg.addColorStop(0.60, `rgba(220, 38, 38, ${(0.06 + intensityNorm * 0.14).toFixed(3)})`);
+      dualBg.addColorStop(1, "rgba(20, 10, 14, 0.25)");
+      targetCtx.fillStyle = dualBg;
+      targetCtx.fillRect(0, 0, w, h);
     }
 
-    // 2) Draw Multi-Layer Vessels onto Offscreen Optical Layer
+    // 2) Subdermal Tissue Shadow Vessels (sorted deepest -> superficial)
     const sortedVessels = [...vessels].sort((a, b) => b.depthMm - a.depthMm);
-    let closestDist2 = Infinity;
-    let closestVein = null;
+    const focusSharpness = 1.0 - intensityNorm * 0.35;
+    const brightnessGain = 0.36 + intensityNorm * 0.64;
 
     for (const vessel of sortedVessels) {
+      // In HIGH-CONTRAST B&W mode, deep thin vessels receive boosted sensitivity
+      const depthBoost = mode === "bw_contrast" ? 0.85 : 0.0;
       const penetration = smoothstep(
-        vessel.depthMm - 1.55,
+        vessel.depthMm - 1.55 - depthBoost,
         vessel.depthMm + 0.55,
         activeDepthMm
       );
       if (penetration <= 0.02) continue;
 
       const pixelPts = vessel.points.map((pt) => geom.toPixel(pt.u, pt.v));
-
-      // Detect nearest vein under beam center for live diameter telemetry
-      for (const p of pixelPts) {
-        const dx = p.x - beamX;
-        const dy = p.y - beamY;
-        const d2 = dx * dx + dy * dy;
-        if (d2 < closestDist2) {
-          closestDist2 = d2;
-          closestVein = vessel;
-        }
-      }
-
-      const pulseDilation = 1 + pulseWave * 0.048 * pulseMultiplier;
-      const baseWidth = Math.max(1.25, vessel.diameterMm * 2.15 * pulseDilation);
-      const scatterBlur = Math.max(
-        0.55,
-        (vessel.depthMm - 1.1) * 0.55 * (1.28 - penetration * 0.55)
+      const pulseDilation = 1 + pulseWave * 0.045;
+      const baseWidth = Math.max(1.3, vessel.diameterMm * 2.15 * pulseDilation);
+      const baseScatter = Math.max(
+        0.75,
+        (vessel.depthMm - 1.0) * 0.52 * focusSharpness * (1.28 - penetration * 0.5)
       );
-      const alpha = clamp(penetration * brightnessGain, 0.05, 0.98);
+      const totalBlur = baseScatter + extraBlurPx;
+      const alpha = clamp(penetration * brightnessGain, 0.06, 0.98);
 
-      optCtx.save();
-      optCtx.lineCap = "round";
-      optCtx.lineJoin = "round";
-      optCtx.filter = `blur(${scatterBlur.toFixed(1)}px)`;
+      targetCtx.save();
+      targetCtx.lineCap = "round";
+      targetCtx.lineJoin = "round";
+      targetCtx.filter = `blur(${totalBlur.toFixed(1)}px)`;
 
       if (mode === "clinical_green") {
-        // Phosphor green luminous veins with soft focused edges over darkened skin
-        optCtx.strokeStyle = `rgba(16, 185, 129, ${(alpha * 0.42).toFixed(3)})`;
-        optCtx.lineWidth = baseWidth + 4.8;
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        // Soft tissue scatter shadow + luminous clinical phosphor green core
+        targetCtx.strokeStyle = `rgba(6, 78, 59, ${(alpha * 0.55).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth + 6.0;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
 
-        optCtx.strokeStyle = `rgba(52, 211, 153, ${(alpha * 0.90).toFixed(3)})`;
-        optCtx.lineWidth = baseWidth;
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        targetCtx.strokeStyle = `rgba(16, 185, 129, ${(alpha * 0.86).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth + 1.2;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
 
-        optCtx.strokeStyle = `rgba(167, 243, 208, ${((0.35 + pulseWave * 0.35 * pulseMultiplier) * alpha).toFixed(3)})`;
-        optCtx.lineWidth = Math.max(0.9, baseWidth * 0.32);
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
-      } else if (mode === "natural_skin") {
-        // Realistic dark blue-violet subcutaneous vein shadows under 630nm red LED skin glow
-        optCtx.strokeStyle = `rgba(55, 28, 78, ${(alpha * 0.42).toFixed(3)})`;
-        optCtx.lineWidth = baseWidth + 3.2;
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        targetCtx.strokeStyle = `rgba(110, 231, 183, ${((0.36 + pulseWave * 0.38) * alpha).toFixed(3)})`;
+        targetCtx.lineWidth = Math.max(1.0, baseWidth * 0.38);
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
+      } else if (mode === "bw_contrast") {
+        // High-Contrast X-ray / Ultrasound Deep Vessel imaging
+        targetCtx.strokeStyle = `rgba(148, 163, 184, ${(alpha * 0.36).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth + 4.8;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
 
-        optCtx.strokeStyle = `rgba(26, 20, 62, ${(alpha * 0.78).toFixed(3)})`;
-        optCtx.lineWidth = baseWidth * 0.92;
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        targetCtx.strokeStyle = `rgba(226, 232, 240, ${(alpha * 0.88).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth * 0.92;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
 
-        // Subtle deep indigo core on systolic beat
-        optCtx.strokeStyle = `rgba(19, 14, 46, ${((0.45 + pulseWave * 0.25) * alpha).toFixed(3)})`;
-        optCtx.lineWidth = Math.max(0.8, baseWidth * 0.42);
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        targetCtx.strokeStyle = `rgba(255, 255, 255, ${((0.45 + pulseWave * 0.42) * alpha).toFixed(3)})`;
+        targetCtx.lineWidth = Math.max(0.9, baseWidth * 0.34);
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
+      } else if (mode === "thermal") {
+        targetCtx.strokeStyle = `rgba(220, 38, 38, ${(alpha * 0.62).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth + 4.5;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
+
+        targetCtx.strokeStyle = `rgba(249, 115, 22, ${(alpha * 0.90).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth * 0.78;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
+
+        targetCtx.strokeStyle = `rgba(253, 224, 71, ${((0.48 + pulseWave * 0.44) * alpha).toFixed(3)})`;
+        targetCtx.lineWidth = Math.max(0.9, baseWidth * 0.32);
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
       } else {
-        // thermal: Blood-flow thermal gradient (red -> orange -> yellow)
-        optCtx.strokeStyle = `rgba(220, 38, 38, ${(alpha * 0.62).toFixed(3)})`;
-        optCtx.lineWidth = baseWidth + 4.5;
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        // DUAL-WAVELENGTH OVERLAY: Realistic tissue-embedded dark blue-violet subdermal shadow
+        targetCtx.strokeStyle = `rgba(55, 26, 74, ${(alpha * 0.40).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth + 4.4;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
 
-        optCtx.strokeStyle = `rgba(249, 115, 22, ${(alpha * 0.90).toFixed(3)})`;
-        optCtx.lineWidth = baseWidth * 0.78;
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        targetCtx.strokeStyle = `rgba(26, 18, 56, ${(alpha * 0.78).toFixed(3)})`;
+        targetCtx.lineWidth = baseWidth * 0.95;
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
 
-        optCtx.strokeStyle = `rgba(253, 224, 71, ${((0.50 + pulseWave * 0.45 * pulseMultiplier) * alpha).toFixed(3)})`;
-        optCtx.lineWidth = Math.max(0.9, baseWidth * 0.34);
-        drawSmoothPolyline(optCtx, pixelPts);
-        optCtx.stroke();
+        targetCtx.strokeStyle = `rgba(18, 12, 42, ${((0.40 + pulseWave * 0.25) * alpha).toFixed(3)})`;
+        targetCtx.lineWidth = Math.max(0.9, baseWidth * 0.44);
+        drawSmoothPolyline(targetCtx, pixelPts);
+        targetCtx.stroke();
       }
-      optCtx.restore();
+      targetCtx.restore();
 
-      // Traveling venous blood flow micro-pulse inside the illuminated spot
+      // Synchronized blood flow wave along vessel
       if (vessel.layer !== "capillary" || penetration > 0.65) {
         renderVenousFlowPacket(
-          optCtx,
+          targetCtx,
           pixelPts,
           vessel,
           nowSec,
           beatsPerSec,
           penetration,
-          mode,
-          pulseMultiplier
+          mode
         );
       }
     }
 
-    // 3) Apply soft-edged radial spotlight alpha mask (destination-in)
-    optCtx.globalCompositeOperation = "destination-in";
-    const softMask = optCtx.createRadialGradient(
-      beamX,
-      beamY,
-      beamRadius * 0.18,
-      beamX,
-      beamY,
-      beamRadius
-    );
-    softMask.addColorStop(0.0, "rgba(0, 0, 0, 1.0)");
-    softMask.addColorStop(0.55, "rgba(0, 0, 0, 0.94)");
-    softMask.addColorStop(0.80, "rgba(0, 0, 0, 0.48)");
-    softMask.addColorStop(1.0, "rgba(0, 0, 0, 0.0)");
-    optCtx.fillStyle = softMask;
-    optCtx.fillRect(0, 0, w, h);
-    optCtx.restore();
-
-    // 4) Composite Soft-Edged Optical Spotlight onto Forearm
-    ctx.save();
-    ctx.drawImage(opticalLayer, 0, 0, w, h);
-
-    // 5) 1W 630nm Red-Green Soft Optical Beam Halo & Rim
-    traceForearmPath(ctx, geom);
-    ctx.clip();
-
-    const ledHalo = ctx.createRadialGradient(
-      beamX,
-      beamY,
-      beamRadius * 0.42,
-      beamX,
-      beamY,
-      beamRadius * 1.12
-    );
-    ledHalo.addColorStop(0.0, "rgba(0, 0, 0, 0)");
-    ledHalo.addColorStop(
-      0.66,
-      mode === "clinical_green"
-        ? `rgba(16, 185, 129, ${(0.08 + intensityNorm * 0.12).toFixed(3)})`
-        : `rgba(239, 68, 68, ${(0.08 + intensityNorm * 0.14).toFixed(3)})`
-    );
-    ledHalo.addColorStop(0.86, `rgba(239, 68, 68, ${(0.18 + intensityNorm * 0.24).toFixed(3)})`);
-    ledHalo.addColorStop(1.0, "rgba(239, 68, 68, 0)");
-
-    ctx.globalCompositeOperation = "screen";
-    ctx.fillStyle = ledHalo;
-    ctx.fillRect(0, 0, w, h);
-    ctx.restore();
-
-    // Update detected vein diameter telemetry
-    if (closestVein && closestDist2 < beamRadius * beamRadius * 0.55) {
-      interaction.detectedDiameterMm = closestVein.diameterMm;
-      interaction.detectedVeinName = closestVein.name;
-    } else {
-      interaction.detectedDiameterMm = activeVNorm < 0.35 ? 3.4 : activeVNorm < 0.72 ? 2.4 : 2.1;
+    // 3) Live Camera CLAHE + Frangi / Top-Hat shadow integration (when physical cam is online)
+    if (state.camera_online && liveVeinMapReady) {
+      targetCtx.save();
+      targetCtx.globalAlpha = 0.36;
+      targetCtx.globalCompositeOperation = mode === "dual_overlay" ? "multiply" : "screen";
+      targetCtx.drawImage(
+        liveVeinMapImg,
+        beamX - beamRadius * 0.85,
+        beamY - beamRadius * 0.85,
+        beamRadius * 1.7,
+        beamRadius * 1.7
+      );
+      targetCtx.restore();
     }
-    telemetryDiameter.textContent = `${interaction.detectedDiameterMm.toFixed(1)} mm`;
 
-    // Subtle Optical Reticle & 630nm Laser Sweep Line
-    renderProbeAperture(beamX, beamY, beamRadius, nowSec, intensityNorm, mode);
+    // 4) Epidermal Pores & Micro-Refraction Overlay ABOVE Subdermal Veins (sells depth!)
+    targetCtx.save();
+    if (extraBlurPx > 0.5) {
+      targetCtx.filter = `blur(${(extraBlurPx * 0.55).toFixed(1)}px)`;
+    }
+    const porePattern = targetCtx.createPattern(poreOverlayTile, "repeat");
+    if (porePattern) {
+      targetCtx.globalAlpha = mode === "dual_overlay" ? 0.88 : 0.45;
+      targetCtx.fillStyle = porePattern;
+      targetCtx.fillRect(0, 0, w, h);
+    }
+    targetCtx.restore();
+
+    targetCtx.restore();
   }
 
   function renderVenousFlowPacket(
@@ -871,11 +939,10 @@
     nowSec,
     beatsPerSec,
     penetration,
-    mode,
-    pulseMultiplier
+    mode
   ) {
     if (pixelPts.length < 3) return;
-    const flowOffset = 1 - ((nowSec * beatsPerSec * 0.48 + vessel.flowPhase) % 1);
+    const flowOffset = 1 - ((nowSec * beatsPerSec * 0.5 + vessel.flowPhase) % 1);
     const idxFloat = flowOffset * (pixelPts.length - 1);
     const idx0 = clamp(Math.floor(idxFloat), 0, pixelPts.length - 2);
     const frac = idxFloat - idx0;
@@ -883,86 +950,466 @@
     const px = pixelPts[idx0].x + (pixelPts[idx0 + 1].x - pixelPts[idx0].x) * frac;
     const py = pixelPts[idx0].y + (pixelPts[idx0 + 1].y - pixelPts[idx0].y) * frac;
 
-    const r = Math.max(3, vessel.diameterMm * 2.2) * (pulseMultiplier > 1 ? 1.25 : 1);
-    let glowColor = `rgba(110, 231, 183, ${(0.55 * penetration).toFixed(3)})`;
-    if (mode === "thermal") {
-      glowColor = `rgba(254, 240, 138, ${(0.62 * penetration).toFixed(3)})`;
-    } else if (mode === "natural_skin") {
+    const r = Math.max(3.2, vessel.diameterMm * 2.1);
+    let glowColor = `rgba(110, 231, 183, ${(0.48 * penetration).toFixed(3)})`;
+    if (mode === "bw_contrast") {
+      glowColor = `rgba(255, 255, 255, ${(0.48 * penetration).toFixed(3)})`;
+    } else if (mode === "thermal") {
+      glowColor = `rgba(254, 240, 138, ${(0.58 * penetration).toFixed(3)})`;
+    } else if (mode === "dual_overlay") {
       glowColor = `rgba(76, 29, 149, ${(0.28 * penetration).toFixed(3)})`;
     }
 
-    const g = targetCtx.createRadialGradient(px, py, 0.5, px, py, r * 2.4);
+    const g = targetCtx.createRadialGradient(px, py, 0.5, px, py, r * 2.3);
     g.addColorStop(0, glowColor);
     g.addColorStop(1, "rgba(0, 0, 0, 0)");
 
     targetCtx.save();
     targetCtx.fillStyle = g;
     targetCtx.beginPath();
-    targetCtx.arc(px, py, r * 2.4, 0, Math.PI * 2);
+    targetCtx.arc(px, py, r * 2.3, 0, Math.PI * 2);
     targetCtx.fill();
     targetCtx.restore();
   }
 
-  function renderProbeAperture(cx, cy, radius, nowSec, intensityNorm, mode) {
+  /**
+   * Analyze straightest & thickest accessible vessel inside the scan aperture after 1.5s dwell.
+   */
+  function findOptimalVenipunctureTarget(geom, beamX, beamY, beamRadius, activeDepthMm) {
+    let bestScore = -1;
+    let bestTarget = null;
+    const searchRadius2 = Math.pow(beamRadius * 0.62, 2);
+
+    for (const vessel of vessels) {
+      if (vessel.depthMm > activeDepthMm + 0.35) continue;
+      const pts = vessel.points.map((pt) => geom.toPixel(pt.u, pt.v));
+
+      for (let i = 2; i < pts.length - 2; i++) {
+        const p = pts[i];
+        const dx = p.x - beamX;
+        const dy = p.y - beamY;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > searchRadius2) continue;
+
+        // Measure local segment straightness (angle change between prev->curr and curr->next)
+        const v1x = p.x - pts[i - 2].x;
+        const v1y = p.y - pts[i - 2].y;
+        const v2x = pts[i + 2].x - p.x;
+        const v2y = pts[i + 2].y - p.y;
+        const n1 = Math.hypot(v1x, v1y) || 1;
+        const n2 = Math.hypot(v2x, v2y) || 1;
+        const cosAngle = clamp((v1x * v2x + v1y * v2y) / (n1 * n2), -1, 1);
+        const straightness = (cosAngle + 1) * 0.5; // 1.0 = perfectly straight
+
+        // Favor thick, straight, shallow-to-optimal depth vessels centered near probe
+        const centerBonus = 1.0 - (d2 / searchRadius2) * 0.45;
+        const depthAccessibility = vessel.depthMm <= 4.5 ? 1.25 : 0.85;
+        const score = vessel.diameterMm * straightness * centerBonus * depthAccessibility;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestTarget = {
+            x: p.x,
+            y: p.y,
+            angle: Math.atan2(v2y + v1y, v2x + v1x),
+            vesselName: vessel.name,
+            diameterMm: vessel.diameterMm,
+            depthMm: vessel.depthMm,
+          };
+        }
+      }
+    }
+    return bestTarget;
+  }
+
+  function updateTargetLockDwell(geom, beamX, beamY, beamRadius, activeDepthMm, nowSec) {
+    if (optical.lastFrameSec === null) {
+      optical.lastFrameSec = nowSec;
+      return;
+    }
+    const dt = clamp(nowSec - optical.lastFrameSec, 0, 0.25);
+    optical.lastFrameSec = nowSec;
+
+    if (!state.laser_active) {
+      optical.dwellSeconds = 0;
+      optical.targetLocked = false;
+      optical.lockedTarget = null;
+      hudLockChip.textContent = "EMITTER OFF";
+      hudLockChip.classList.remove("is-locked");
+      return;
+    }
+
+    const movedDist = Math.hypot(
+      state.scan_x - optical.lastStableScanX,
+      state.scan_y - optical.lastStableScanY
+    );
+
+    if (movedDist < 0.65) {
+      optical.dwellSeconds += dt;
+    } else {
+      optical.lastStableScanX = state.scan_x;
+      optical.lastStableScanY = state.scan_y;
+      optical.dwellSeconds = 0;
+      optical.targetLocked = false;
+      optical.lockedTarget = null;
+    }
+
+    if (optical.dwellSeconds >= TARGET_DWELL_SEC) {
+      const candidate = findOptimalVenipunctureTarget(
+        geom,
+        beamX,
+        beamY,
+        beamRadius,
+        activeDepthMm
+      );
+      if (candidate) {
+        const wasLocked = optical.targetLocked;
+        optical.targetLocked = true;
+        optical.lockedTarget = candidate;
+        hudLockChip.textContent = `TARGET LOCKED • Ø ${candidate.diameterMm.toFixed(1)} mm`;
+        hudLockChip.classList.add("is-locked");
+        telemetryDiameter.textContent = `${candidate.diameterMm.toFixed(1)} mm`;
+        if (!wasLocked) {
+          audio.playTargetLocked();
+        }
+        return;
+      }
+    }
+
+    optical.targetLocked = false;
+    optical.lockedTarget = null;
+    const pct = Math.min(99, Math.round((optical.dwellSeconds / TARGET_DWELL_SEC) * 100));
+    hudLockChip.textContent = `LOCKING VESSEL... ${pct}%`;
+    hudLockChip.classList.remove("is-locked");
+  }
+
+  function renderTargetLockOverlay(target) {
+    if (!target) return;
+    const { x, y, angle, diameterMm, depthMm, vesselName } = target;
+
     ctx.save();
-    const ringRadius = radius * 0.86;
+    ctx.translate(x, y);
 
-    // Soft outer 630nm red LED indicator arc
-    ctx.strokeStyle = `rgba(239, 68, 68, ${0.26 + intensityNorm * 0.36})`;
-    ctx.lineWidth = 1.4;
+    // Subtle rotating medical target ring
+    ctx.strokeStyle = "#fde047";
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+    ctx.arc(0, 0, 17, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Inner dashed emerald reticle circle
-    ctx.strokeStyle =
-      mode === "thermal"
-        ? "rgba(251, 191, 36, 0.42)"
-        : "rgba(16, 185, 129, 0.42)";
+    // Axis ticks aligned with vessel flow direction
+    ctx.save();
+    ctx.rotate(angle);
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-24, 0);
+    ctx.lineTo(-12, 0);
+    ctx.moveTo(12, 0);
+    ctx.lineTo(24, 0);
+    ctx.moveTo(0, -14);
+    ctx.lineTo(0, -8);
+    ctx.moveTo(0, 8);
+    ctx.lineTo(0, 14);
+    ctx.stroke();
+    ctx.restore();
+
+    // Clinical Venipuncture Callout Tag
+    const line1 = "TARGET LOCKED";
+    const line2 = `Ø ${diameterMm.toFixed(1)} mm | DEPTH: ${depthMm.toFixed(1)} mm | OPTIMAL ACCESS`;
+    const boxW = 296;
+    const boxH = 38;
+    const offsetX = 24;
+    const offsetY = -20;
+
+    // Leader line
+    ctx.strokeStyle = "rgba(253, 224, 71, 0.8)";
     ctx.lineWidth = 1.1;
-    ctx.setLineDash([5, 6]);
     ctx.beginPath();
-    ctx.arc(cx, cy, ringRadius * 0.94, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // Moving optical laser sweep line inside spotlight
-    const sweepOffset = Math.sin(nowSec * 2.3) * (ringRadius * 0.68);
-    const halfSpan = Math.sqrt(Math.max(0, ringRadius * ringRadius - sweepOffset * sweepOffset)) * 0.88;
-    const sweepGrad = ctx.createLinearGradient(cx - halfSpan, cy + sweepOffset, cx + halfSpan, cy + sweepOffset);
-    sweepGrad.addColorStop(0, "rgba(239, 68, 68, 0)");
-    sweepGrad.addColorStop(0.5, `rgba(239, 68, 68, ${0.32 + intensityNorm * 0.44})`);
-    sweepGrad.addColorStop(1, "rgba(239, 68, 68, 0)");
-    ctx.strokeStyle = sweepGrad;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(cx - halfSpan, cy + sweepOffset);
-    ctx.lineTo(cx + halfSpan, cy + sweepOffset);
+    ctx.moveTo(14, -6);
+    ctx.lineTo(offsetX, offsetY + 14);
     ctx.stroke();
 
-    // Precision target crosshair at beam center
-    ctx.strokeStyle = "rgba(52, 211, 153, 0.55)";
-    ctx.lineWidth = 1;
+    ctx.fillStyle = "rgba(4, 9, 18, 0.88)";
+    ctx.strokeStyle = "rgba(253, 224, 71, 0.72)";
+    ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.moveTo(cx - 9, cy);
-    ctx.lineTo(cx + 9, cy);
-    ctx.moveTo(cx, cy - 9);
-    ctx.lineTo(cx, cy + 9);
+    ctx.roundRect(offsetX, offsetY, boxW, boxH, 7);
+    ctx.fill();
     ctx.stroke();
+
+    ctx.fillStyle = "#fde047";
+    ctx.font = "700 10px 'JetBrains Mono', monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(`${line1} (${vesselName})`, offsetX + 9, offsetY + 6);
+
+    ctx.fillStyle = "#6ee7b7";
+    ctx.font = "600 9.5px 'JetBrains Mono', monospace";
+    ctx.fillText(line2, offsetX + 9, offsetY + 20);
+
     ctx.restore();
   }
 
-  function getAnatomicalRegionLabel(scanNorm) {
-    if (scanNorm < 0.30) {
-      return { upper: "DİRSƏK İÇİ (CUBITAL)", short: "DİRSƏK İÇİ", en: "Cubital Fossa" };
+  function renderOpticalAperture(w, h, dpr, geom, nowSec) {
+    // Map physical device coordinates (scan_x, scan_y in 0..100%) to forearm optical zone
+    const xNorm = clamp(state.scan_x / 100, 0, 1);
+    const yNorm = clamp(state.scan_y / 100, 0, 1);
+
+    const targetBeamX = geom.centerX + (xNorm - 0.5) * geom.maxHalfW * 1.45;
+    const targetBeamY = geom.topY + (0.10 + yNorm * 0.78) * geom.armLen;
+
+    const targetXNorm = targetBeamX / Math.max(1, w);
+    const targetYNorm = targetBeamY / Math.max(1, h);
+
+    optical.beamXNorm += (targetXNorm - optical.beamXNorm) * 0.25;
+    optical.beamYNorm += (targetYNorm - optical.beamYNorm) * 0.25;
+
+    const beamX = optical.beamXNorm * w;
+    const beamY = optical.beamYNorm * h;
+    const intensityNorm = clamp(state.intensity / 100, 0, 1);
+    const beamRadius =
+      Math.max(122, Math.min(geom.maxHalfW * 1.38, geom.armLen * 0.30)) *
+      (0.88 + intensityNorm * 0.16);
+
+    // Cardiac Pulse Synchronization (74 BPM)
+    const bpm = clamp(state.heart_rate || 74, 35, 200);
+    const beatsPerSec = bpm / 60;
+    const beatCycle = (nowSec * beatsPerSec) % 1;
+    const boostMul = nowSec < optical.pulseBoostUntil ? 1.45 : 1.0;
+    const pulseWave = clamp(cardiacPulseWave(beatCycle) * boostMul, 0, 1.35);
+
+    if (state.laser_active && beatCycle < 0.22) {
+      pulseBeatDot.classList.add("is-beating");
+    } else {
+      pulseBeatDot.classList.remove("is-beating");
     }
-    if (scanNorm < 0.72) {
-      return { upper: "ORTA ÖN QOL", short: "ÖN QOL", en: "Medial Forearm" };
+
+    const regionLabel = getAnatomicalRegionLabel(yNorm);
+    hudRegionChip.textContent = `REGION: ${regionLabel.upper}`;
+
+    const activeDepthMm = clamp(state.depth_mm || 1.2 + intensityNorm * 7.3, 1.2, 8.5);
+    updateTargetLockDwell(geom, beamX, beamY, beamRadius, activeDepthMm, nowSec);
+
+    if (!state.laser_active) {
+      telemetryDiameter.textContent = "-- mm";
+      renderGlobalLensVignette(w, h);
+      return;
     }
-    return { upper: "BİLƏK (DISTAL)", short: "BİLƏK", en: "Distal Wrist" };
+
+    const mode = normalizeMode(state.mode);
+    const pixW = canvas.width;
+    const pixH = canvas.height;
+    if (sharpLayer.width !== pixW || sharpLayer.height !== pixH) {
+      sharpLayer.width = pixW;
+      sharpLayer.height = pixH;
+      blurLayer.width = pixW;
+      blurLayer.height = pixH;
+    }
+
+    // Periodically pull live CLAHE + Frangi map when physical camera is active
+    if (state.camera_online && performance.now() - lastVeinMapFetchMs > 220) {
+      lastVeinMapFetchMs = performance.now();
+      liveVeinMapImg.src = `${API_VEIN_MAP_URL}?t=${Date.now()}`;
+    }
+
+    // Pass A: Crisp Focal Plane Center
+    drawOpticalSceneToBuffer(
+      sharpCtx, w, h, dpr, geom, beamX, beamY, beamRadius,
+      mode, intensityNorm, activeDepthMm, pulseWave, beatsPerSec, nowSec, 0.0
+    );
+    sharpCtx.save();
+    sharpCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sharpCtx.globalCompositeOperation = "destination-in";
+    const sharpMask = sharpCtx.createRadialGradient(
+      beamX, beamY, beamRadius * 0.20,
+      beamX, beamY, beamRadius * 0.78
+    );
+    sharpMask.addColorStop(0.0, "rgba(0,0,0,1)");
+    sharpMask.addColorStop(0.65, "rgba(0,0,0,0.85)");
+    sharpMask.addColorStop(1.0, "rgba(0,0,0,0)");
+    sharpCtx.fillStyle = sharpMask;
+    sharpCtx.fillRect(0, 0, w, h);
+    sharpCtx.restore();
+
+    // Pass B: Peripheral Optical Focus Gaussian Blur Ring (kənarlarda fokus bulanıqlığı)
+    drawOpticalSceneToBuffer(
+      blurCtx, w, h, dpr, geom, beamX, beamY, beamRadius,
+      mode, intensityNorm, activeDepthMm, pulseWave, beatsPerSec, nowSec, 4.8
+    );
+    blurCtx.save();
+    blurCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    blurCtx.globalCompositeOperation = "destination-in";
+    const blurMask = blurCtx.createRadialGradient(
+      beamX, beamY, beamRadius * 0.35,
+      beamX, beamY, beamRadius
+    );
+    blurMask.addColorStop(0.0, "rgba(0,0,0,0)");
+    blurMask.addColorStop(0.45, "rgba(0,0,0,0.65)");
+    blurMask.addColorStop(0.76, "rgba(0,0,0,0.72)");
+    blurMask.addColorStop(1.0, "rgba(0,0,0,0)");
+    blurCtx.fillStyle = blurMask;
+    blurCtx.fillRect(0, 0, w, h);
+    blurCtx.restore();
+
+    // Composite blurred peripheral focus ring + sharp focal center onto main canvas
+    ctx.drawImage(blurLayer, 0, 0, w, h);
+    ctx.drawImage(sharpLayer, 0, 0, w, h);
+
+    // 630nm Red Optical Illumination Halo & Optical Vignette
+    ctx.save();
+    traceForearmPath(ctx, geom);
+    ctx.clip();
+
+    const ledHalo = ctx.createRadialGradient(
+      beamX, beamY, beamRadius * 0.45,
+      beamX, beamY, beamRadius * 1.1
+    );
+    ledHalo.addColorStop(0.0, "rgba(0, 0, 0, 0)");
+    ledHalo.addColorStop(
+      0.66,
+      mode === "clinical_green"
+        ? `rgba(16, 185, 129, ${(0.07 + intensityNorm * 0.11).toFixed(3)})`
+        : `rgba(239, 68, 68, ${(0.09 + intensityNorm * 0.16).toFixed(3)})`
+    );
+    ledHalo.addColorStop(0.86, `rgba(239, 68, 68, ${(0.18 + intensityNorm * 0.25).toFixed(3)})`);
+    ledHalo.addColorStop(1.0, "rgba(239, 68, 68, 0)");
+    ctx.globalCompositeOperation = "screen";
+    ctx.fillStyle = ledHalo;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+
+    // Subtle Optical Lens Frame & Global Vignette
+    renderProbeLensRing(beamX, beamY, beamRadius, intensityNorm, mode);
+    renderGlobalLensVignette(w, h);
+
+    if (optical.targetLocked && optical.lockedTarget) {
+      renderTargetLockOverlay(optical.lockedTarget);
+    } else {
+      const nearest = findOptimalVenipunctureTarget(
+        geom, beamX, beamY, beamRadius, activeDepthMm
+      );
+      if (nearest) {
+        telemetryDiameter.textContent = `${nearest.diameterMm.toFixed(1)} mm`;
+      }
+    }
   }
 
-  function resizeCanvasIfNeeded() {
+  function renderProbeLensRing(cx, cy, radius, intensityNorm, mode) {
+    ctx.save();
+    const r = radius * 0.88;
+    ctx.strokeStyle = `rgba(239, 68, 68, ${0.28 + intensityNorm * 0.36})`;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle =
+      mode === "bw_contrast"
+        ? "rgba(226, 232, 240, 0.38)"
+        : "rgba(16, 185, 129, 0.38)";
+    ctx.lineWidth = 1.0;
+    ctx.setLineDash([4, 6]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.94, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  function renderGlobalLensVignette(w, h) {
+    const cx = w * 0.5;
+    const cy = h * 0.48;
+    const maxR = Math.hypot(w, h) * 0.56;
+    const vig = ctx.createRadialGradient(cx, cy, maxR * 0.42, cx, cy, maxR);
+    vig.addColorStop(0, "rgba(0, 0, 0, 0)");
+    vig.addColorStop(0.75, "rgba(2, 5, 10, 0.32)");
+    vig.addColorStop(1, "rgba(1, 3, 7, 0.82)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  /**
+   * Real-Time Scrolling Hospital PPG Plethysmogram Waveform (74 BPM synchronized)
+   */
+  function renderPpgWaveform(nowSec) {
+    const rect = ppgCanvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    if (ppgCanvas.width !== w * dpr || ppgCanvas.height !== h * dpr) {
+      ppgCanvas.width = w * dpr;
+      ppgCanvas.height = h * dpr;
+    }
+
+    const nowMs = nowSec * 1000;
+    const bpm = clamp(state.heart_rate || 74, 35, 200);
+    const beatsPerSec = bpm / 60;
+
+    if (nowMs - ppgState.lastSampleMs >= 16) {
+      ppgState.lastSampleMs = nowMs;
+      const phase = (nowSec * beatsPerSec) % 1;
+      const boostMul = nowSec < optical.pulseBoostUntil ? 1.25 : 1.0;
+      const val = clamp(cardiacPulseWave(phase) * boostMul, 0, 1.0);
+      ppgState.buffer[ppgState.cursor] = val;
+      ppgState.cursor = (ppgState.cursor + 1) % ppgState.buffer.length;
+    }
+
+    ppgCtx.save();
+    ppgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ppgCtx.clearRect(0, 0, w, h);
+
+    // Subtle oscilloscope grid
+    ppgCtx.strokeStyle = "rgba(16, 185, 129, 0.08)";
+    ppgCtx.lineWidth = 1;
+    ppgCtx.beginPath();
+    ppgCtx.moveTo(0, h * 0.5);
+    ppgCtx.lineTo(w, h * 0.5);
+    ppgCtx.stroke();
+
+    const len = ppgState.buffer.length;
+    const stepX = w / (len - 1);
+
+    // Draw trailing phosphor sweep curve (skip narrow erase gap right ahead of write cursor)
+    ppgCtx.lineWidth = 1.8;
+    ppgCtx.lineJoin = "round";
+    for (let i = 1; i < len; i++) {
+      const idxA = (ppgState.cursor + i - 1) % len;
+      const idxB = (ppgState.cursor + i) % len;
+      if (i < 10) continue; // Sweep eraser gap like real clinical monitors
+
+      const ageAlpha = Math.pow(i / len, 1.35);
+      const yA = h * 0.84 - ppgState.buffer[idxA] * (h * 0.68);
+      const yB = h * 0.84 - ppgState.buffer[idxB] * (h * 0.68);
+
+      ppgCtx.strokeStyle = `rgba(52, 211, 153, ${(0.15 + ageAlpha * 0.85).toFixed(3)})`;
+      ppgCtx.beginPath();
+      ppgCtx.moveTo((i - 1) * stepX, yA);
+      ppgCtx.lineTo(i * stepX, yB);
+      ppgCtx.stroke();
+    }
+
+    // Bright leading phosphor dot
+    const lastIdx = (ppgState.cursor - 1 + len) % len;
+    const leadX = (len - 1) * stepX;
+    const leadY = h * 0.84 - ppgState.buffer[lastIdx] * (h * 0.68);
+    ppgCtx.fillStyle = "#a7f3d0";
+    ppgCtx.shadowColor = "#10b981";
+    ppgCtx.shadowBlur = 8;
+    ppgCtx.beginPath();
+    ppgCtx.arc(leadX, leadY, 2.3, 0, Math.PI * 2);
+    ppgCtx.fill();
+
+    ppgCtx.restore();
+  }
+
+  function getAnatomicalRegionLabel(yNorm) {
+    if (yNorm < 0.30) return { upper: "DİRSƏK İÇİ (CUBITAL)" };
+    if (yNorm < 0.72) return { upper: "ORTA ÖN QOL" };
+    return { upper: "BİLƏK (DISTAL)" };
+  }
+
+  function resizeMainCanvas() {
     const rect = canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.max(1, Math.round(rect.width * dpr));
@@ -975,17 +1422,27 @@
   }
 
   function renderFrame(timestampMs) {
-    const { width, height, dpr } = resizeCanvasIfNeeded();
+    const nowSec = timestampMs * 0.001;
+    const { width, height, dpr } = resizeMainCanvas();
     if (width > 2 && height > 2) {
       ctx.save();
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       const geom = getForearmGeometry(width, height);
       renderForearmBase(width, height, geom);
-      renderOpticalSpotlight(width, height, dpr, geom, timestampMs * 0.001);
+      renderOpticalAperture(width, height, dpr, geom, nowSec);
       ctx.restore();
     }
+    renderPpgWaveform(nowSec);
     window.requestAnimationFrame(renderFrame);
   }
+
+  // Clinical Clock
+  function updateClock() {
+    const d = new Date();
+    clinicalClock.textContent = d.toTimeString().slice(0, 8);
+  }
+  updateClock();
+  setInterval(updateClock, 1000);
 
   // UI Synchronization
   function syncUIWithState() {
@@ -995,7 +1452,7 @@
     if (state.laser_active) {
       systemStatusPill.classList.add("is-active");
       systemStatusPill.classList.remove("is-standby");
-      systemStatusText.textContent = "OPTİK SKAN AKTİV";
+      systemStatusText.textContent = "EMITTER ACTIVE";
       viewportFrame.classList.add("laser-on");
       laserToggleBtn.classList.add("is-on");
       laserToggleBtn.classList.remove("is-off");
@@ -1003,7 +1460,7 @@
     } else {
       systemStatusPill.classList.remove("is-active");
       systemStatusPill.classList.add("is-standby");
-      systemStatusText.textContent = "GÖZLƏMƏ REJİMİ";
+      systemStatusText.textContent = "EMITTER STANDBY";
       viewportFrame.classList.remove("laser-on");
       laserToggleBtn.classList.remove("is-on");
       laserToggleBtn.classList.add("is-off");
@@ -1013,14 +1470,14 @@
     if (state.esp32_online) {
       esp32StatusPill.classList.add("is-online");
       esp32StatusPill.classList.remove("is-standby");
-      esp32StatusText.textContent = "ESP32 HARDWARE: ONLINE";
-      intensitySourceBadge.textContent = "ESP32 POT SYNC";
+      esp32StatusText.textContent = "ESP32 TELEMETRY: ACTIVE";
+      intensitySourceBadge.textContent = "ESP32 SYNC";
       intensitySourceBadge.classList.add("is-esp32");
     } else {
       esp32StatusPill.classList.remove("is-online");
       esp32StatusPill.classList.add("is-standby");
       esp32StatusText.textContent = "SIMULATION STANDBY";
-      intensitySourceBadge.textContent = "MANUAL / POT";
+      intensitySourceBadge.textContent = "GPIO 34 POT";
       intensitySourceBadge.classList.remove("is-esp32");
     }
 
@@ -1031,27 +1488,41 @@
     });
 
     const modeLabels = {
-      clinical_green: "MODE: CLN-GREEN 630nm",
-      natural_skin: "MODE: AR NATURAL SKIN",
-      thermal: "MODE: THERMAL BLOOD FLOW",
+      clinical_green: "INVERSE GREEN (CLINICAL)",
+      bw_contrast: "HIGH-CONTRAST B&W (DEEP)",
+      dual_overlay: "DUAL-WAVELENGTH OVERLAY",
+      thermal: "THERMAL BLOOD FLOW",
     };
-    hudModeChip.textContent = modeLabels[canonicalMode] || "MODE: CLN-GREEN 630nm";
+    hudModeChip.textContent = modeLabels[canonicalMode] || "INVERSE GREEN (CLINICAL)";
 
-    if (!interaction.draggingIntensity) {
+    if (!optical.draggingIntensity) {
       intensitySlider.value = String(state.intensity);
-    }
-    if (!interaction.draggingScanPos) {
-      scanPosSlider.value = String(state.scan_pos);
     }
 
     intensityValueLabel.textContent = `${state.intensity}%`;
     depthValueLabel.textContent = `${Number(state.depth_mm).toFixed(1)} mm`;
-    scanPosValueLabel.textContent = `${state.scan_pos}%`;
-
     telemetryDepth.textContent = `${Number(state.depth_mm).toFixed(1)} mm`;
     telemetryPulse.textContent = `${state.heart_rate} BPM`;
+    telemetrySpo2.innerHTML = `SpO<sub>2</sub> / Hb Contrast: ${state.spo2 || 98}%`;
+
+    // Physical Motion & Gyroscope Telemetry
+    scanCoordsLabel.textContent = `${Number(state.scan_x).toFixed(1)}% / ${Number(state.scan_y).toFixed(1)}%`;
+    const dxSign = state.dx >= 0 ? "+" : "";
+    const dySign = state.dy >= 0 ? "+" : "";
+    motionVectorLabel.textContent = `${dxSign}${Number(state.dx).toFixed(1)} / ${dySign}${Number(state.dy).toFixed(1)}`;
+    trackingModeBadge.textContent = String(state.tracking_mode || "standby").toUpperCase();
+    trackingModeBadge.classList.toggle("is-live", state.camera_online || state.gyro_online);
+
+    sensorLinkStatus.textContent = state.gyro_online ? "GYRO /sensor: ACTIVE" : "GYRO /sensor: STANDBY";
+    sensorLinkStatus.classList.toggle("is-live", state.gyro_online);
+
+    cameraStatusLabel.textContent = state.camera_online ? "OPTIC CAM: LIVE" : "OPTIC CAM: STANDBY";
+    cameraStatusLabel.classList.toggle("is-live", state.camera_online);
+
+    // ZK-SJVA-4X Buck-Boost & Thermal Readouts
     voltageReadout.textContent = `${Number(state.voltage).toFixed(2)} V`;
     currentReadout.textContent = `${state.current_ma} mA`;
+    ledTempReadout.textContent = `${Number(state.led_temp_c || 36.8).toFixed(1)}°C`;
 
     const loadPct = clamp((state.current_ma / 472) * 100, 0, 100);
     currentLoadBar.style.width = `${loadPct.toFixed(1)}%`;
@@ -1067,17 +1538,19 @@
       if (!resp.ok) return;
       const updated = await resp.json();
       Object.assign(state, updated);
+      optical.prevRemoteMode = normalizeMode(state.mode);
+      optical.prevRemoteLaser = state.laser_active;
       syncUIWithState();
     } catch {
-      // Keep responsive local state if network temporarily unavailable
+      // Keep responsive local state
     }
   }
 
   function scheduleControlUpdate(partial) {
-    if (interaction.pendingControlTimer) {
-      clearTimeout(interaction.pendingControlTimer);
+    if (optical.pendingControlTimer) {
+      clearTimeout(optical.pendingControlTimer);
     }
-    interaction.pendingControlTimer = setTimeout(() => {
+    optical.pendingControlTimer = setTimeout(() => {
       postControl(partial);
     }, 45);
   }
@@ -1091,13 +1564,23 @@
       const resp = await fetch(API_STATE_URL, { cache: "no-store" });
       if (!resp.ok) return;
       const remote = await resp.json();
-      if (interaction.draggingIntensity) {
+      if (optical.draggingIntensity) {
         delete remote.intensity;
         delete remote.depth_mm;
       }
-      if (interaction.draggingScanPos || interaction.followMouse) {
-        delete remote.scan_pos;
+
+      // Play clinical audio feedback when hardware (ESP32 GPIO 26) toggles mode or laser
+      const nextMode = normalizeMode(remote.mode);
+      if (nextMode !== optical.prevRemoteMode) {
+        optical.prevRemoteMode = nextMode;
+        audio.playModeBeep();
       }
+      if (typeof remote.laser_active === "boolean" && remote.laser_active !== optical.prevRemoteLaser) {
+        optical.prevRemoteLaser = remote.laser_active;
+        if (remote.laser_active) audio.playPowerOn();
+        else audio.playPowerOff();
+      }
+
       Object.assign(state, remote);
       syncUIWithState();
     } catch {
@@ -1107,23 +1590,37 @@
     }
   }
 
-  // Event Listeners
+  // Control Panel Event Listeners (No canvas mousemove/click position handlers!)
+  audioToggleBtn.addEventListener("click", () => {
+    audio.enabled = !audio.enabled;
+    audioToggleBtn.classList.toggle("is-muted", !audio.enabled);
+    audioToggleBtn.classList.toggle("is-unmuted", audio.enabled);
+    audioToggleBtn.setAttribute("aria-pressed", audio.enabled ? "true" : "false");
+    audioIconOn.classList.toggle("hidden", !audio.enabled);
+    audioIconOff.classList.toggle("hidden", audio.enabled);
+    audioLabel.textContent = audio.enabled ? "BEEP ON" : "MUTED";
+    if (audio.enabled) {
+      audio.playModeBeep();
+    }
+  });
+
   modeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.mode;
       if (!mode) return;
       state.mode = mode;
+      optical.prevRemoteMode = mode;
+      audio.playModeBeep();
       syncUIWithState();
       postControl({ mode });
     });
   });
 
   intensitySlider.addEventListener("pointerdown", () => {
-    interaction.draggingIntensity = true;
+    optical.draggingIntensity = true;
   });
   const clearDragLocks = () => {
-    interaction.draggingIntensity = false;
-    interaction.draggingScanPos = false;
+    optical.draggingIntensity = false;
   };
   window.addEventListener("pointerup", clearDragLocks);
   window.addEventListener("pointercancel", clearDragLocks);
@@ -1138,69 +1635,42 @@
     scheduleControlUpdate({ intensity });
   });
 
-  scanPosSlider.addEventListener("pointerdown", () => {
-    interaction.draggingScanPos = true;
-    interaction.followMouse = false;
-  });
-  scanPosSlider.addEventListener("input", () => {
-    interaction.followMouse = false;
-    const scan_pos = Number(scanPosSlider.value);
-    state.scan_pos = scan_pos;
-    syncUIWithState();
-    scheduleControlUpdate({ scan_pos });
+  recenterBtn.addEventListener("click", async () => {
+    audio.playModeBeep();
+    try {
+      const resp = await fetch(API_RESET_URL, { method: "POST" });
+      if (resp.ok) {
+        Object.assign(state, await resp.json());
+        optical.dwellSeconds = 0;
+        optical.targetLocked = false;
+        optical.lockedTarget = null;
+        syncUIWithState();
+      }
+    } catch {
+      // Ignore transient network errors
+    }
   });
 
   laserToggleBtn.addEventListener("click", () => {
     state.laser_active = !state.laser_active;
+    optical.prevRemoteLaser = state.laser_active;
     state.current_ma = state.laser_active ? Math.round((state.intensity / 100) * 472) : 0;
+    if (state.laser_active) audio.playPowerOn();
+    else audio.playPowerOff();
     syncUIWithState();
     postControl({ laser_active: state.laser_active });
   });
 
   pulseTestBtn.addEventListener("click", () => {
-    const nowSec = performance.now() * 0.001;
-    interaction.pulseBoostUntil = nowSec + 4.5;
+    audio.playModeBeep();
+    optical.pulseBoostUntil = performance.now() * 0.001 + 4.5;
     pulseTestBtn.classList.add("is-pulsing");
     setTimeout(() => {
       pulseTestBtn.classList.remove("is-pulsing");
     }, 4500);
   });
 
-  // Mouse Hover & Touch Tracking along the Forearm
-  function handleCanvasPointer(e) {
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const xNorm = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-    const yNorm = clamp((e.clientY - rect.top) / rect.height, 0, 1);
-
-    interaction.pointerXNorm = xNorm;
-    interaction.pointerYNorm = yNorm;
-    interaction.pointerInside = true;
-    interaction.followMouse = true;
-
-    // Reflect longitudinal position along forearm onto Probe Position control
-    const mappedScanPos = Math.round(clamp(((yNorm - 0.16) / 0.68) * 100, 0, 100));
-    if (mappedScanPos !== state.scan_pos) {
-      state.scan_pos = mappedScanPos;
-      syncUIWithState();
-
-      const now = performance.now();
-      if (now - interaction.lastMouseSyncMs > 180) {
-        interaction.lastMouseSyncMs = now;
-        scheduleControlUpdate({ scan_pos: mappedScanPos });
-      }
-    }
-  }
-
-  canvas.addEventListener("pointerdown", handleCanvasPointer);
-  canvas.addEventListener("pointermove", handleCanvasPointer);
-  canvas.addEventListener("pointerleave", () => {
-    interaction.pointerInside = false;
-    interaction.followMouse = false;
-  });
-
-  // Initialize
+  // Start Polling & Animation
   syncUIWithState();
   pollServerState();
   setInterval(pollServerState, POLL_INTERVAL_MS);
