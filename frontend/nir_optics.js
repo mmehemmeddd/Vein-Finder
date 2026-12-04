@@ -33,12 +33,16 @@
   const intensitySlider = document.getElementById("intensitySlider");
   const potValueChip = document.getElementById("potValueChip");
   const depthValueLabel = document.getElementById("depthValueLabel");
+  const apertureSlider = document.getElementById("apertureSlider");
+  const apertureValueChip = document.getElementById("apertureValueChip");
 
   const voltageReadout = document.getElementById("voltageReadout");
   const currentReadout = document.getElementById("currentReadout");
 
   const laserToggleBtn = document.getElementById("laserToggleBtn");
   const laserToggleText = document.getElementById("laserToggleText");
+  const freezeBtn = document.getElementById("freezeBtn");
+  const freezeBtnText = document.getElementById("freezeBtnText");
   const captureBtn = document.getElementById("captureBtn");
 
   // Authoritative Scanner State
@@ -49,6 +53,7 @@
     mode: "raw_nir",
     scan_x: 50.0,
     scan_y: 50.0,
+    tracking_mode: "standby",
     camera_online: false,
     gyro_online: false,
     voltage: 4.2,
@@ -59,6 +64,11 @@
 
   let draggingIntensity = false;
   let pendingControlTimer = null;
+  let frozen = false;
+  let apertureScale = 1.0;
+  let mouseInside = false;
+  let mouseXNorm = 0.5;
+  let mouseYNorm = 0.5;
   let smoothBeamX = 0.5;
   let smoothBeamY = 0.5;
   let lastVeinMapFetchMs = 0;
@@ -596,18 +606,30 @@
     // Subtle dim ambient forearm outside the bright illumination cone
     renderStandbyDarkForearm(w, h, geom, nowMs);
 
-    // Keep beam focused on central vascular junction when phone gyro is inactive
-    const activeX = state.gyro_online || state.camera_online ? state.scan_x : 50.0;
-    const activeY = state.gyro_online || state.camera_online ? state.scan_y : 50.0;
+    // Priority: Hardware sensors (ESP32 coords / Gyro / Optical Cam) > Mouse EMA > Center
+    const hardwareHasCoords =
+      state.gyro_online ||
+      state.camera_online ||
+      (state.esp32_online && state.tracking_mode === "esp32");
 
-    const xNorm = clamp(activeX / 100, 0, 1);
-    const yNorm = clamp(activeY / 100, 0, 1);
+    let targetXNorm = 0.5;
+    let targetYNorm = 0.5;
+    let emaAlpha = 0.06; // Gentle glide back to center when cursor leaves
 
-    const targetXNorm = (geom.centerX + (xNorm - 0.5) * geom.maxHalfW * 1.5) / Math.max(1, w);
-    const targetYNorm = (geom.topY + (0.08 + yNorm * 0.84) * geom.armLen) / Math.max(1, h);
+    if (hardwareHasCoords) {
+      const xNorm = clamp(state.scan_x / 100, 0, 1);
+      const yNorm = clamp(state.scan_y / 100, 0, 1);
+      targetXNorm = (geom.centerX + (xNorm - 0.5) * geom.maxHalfW * 1.5) / Math.max(1, w);
+      targetYNorm = (geom.topY + (0.08 + yNorm * 0.84) * geom.armLen) / Math.max(1, h);
+      emaAlpha = 0.28;
+    } else if (mouseInside) {
+      targetXNorm = mouseXNorm;
+      targetYNorm = mouseYNorm;
+      emaAlpha = 0.20;
+    }
 
-    smoothBeamX += (targetXNorm - smoothBeamX) * 0.28;
-    smoothBeamY += (targetYNorm - smoothBeamY) * 0.28;
+    smoothBeamX += (targetXNorm - smoothBeamX) * emaAlpha;
+    smoothBeamY += (targetYNorm - smoothBeamY) * emaAlpha;
 
     const beamX = smoothBeamX * w;
     const beamY = smoothBeamY * h;
@@ -618,7 +640,8 @@
 
     const coneRadius =
       Math.max(150, Math.min(geom.maxHalfW * 1.44, geom.armLen * 0.31)) *
-      (0.86 + intensityNorm * 0.18);
+      (0.86 + intensityNorm * 0.18) *
+      apertureScale;
 
     const pixW = canvas.width;
     const pixH = canvas.height;
@@ -830,12 +853,21 @@
   }
 
   function renderLoop(nowMs) {
-    const { w, h, dpr } = resizeCanvas();
-    if (w > 2 && h > 2) {
-      ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      renderOpticalFeed(w, h, dpr, nowMs);
-      ctx.restore();
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.max(1, Math.round(rect.width * dpr));
+    const targetH = Math.max(1, Math.round(rect.height * dpr));
+    const sizeChanged = canvas.width !== targetW || canvas.height !== targetH;
+
+    // When FREEZE IMAGE is active, keep the exact frozen frame intact
+    if (!frozen || sizeChanged) {
+      const { w, h, dpr: curDpr } = resizeCanvas();
+      if (w > 2 && h > 2) {
+        ctx.save();
+        ctx.setTransform(curDpr, 0, 0, curDpr, 0, 0);
+        renderOpticalFeed(w, h, curDpr, nowMs);
+        ctx.restore();
+      }
     }
     window.requestAnimationFrame(renderLoop);
   }
@@ -869,7 +901,17 @@
     navIpBadge.textContent = `HOST: ${ip}`;
     cardIpText.textContent = `${ip}:5000`;
 
-    gyroStatusText.textContent = state.gyro_online ? "GYRO ACTIVE" : "CENTER LOCK";
+    if (frozen) {
+      gyroStatusText.textContent = "IMAGE FROZEN";
+    } else if (state.esp32_online) {
+      gyroStatusText.textContent = "ESP32 PRIORITY";
+    } else if (state.gyro_online) {
+      gyroStatusText.textContent = "GYRO ACTIVE";
+    } else if (mouseInside) {
+      gyroStatusText.textContent = "MOUSE TRACKING";
+    } else {
+      gyroStatusText.textContent = "CENTER LOCK";
+    }
 
     modeButtons.forEach((btn) => {
       const selected = btn.dataset.mode === canonicalMode;
@@ -878,11 +920,21 @@
     });
 
     const clampedSlider = clamp(state.intensity, 10, 100);
-    if (!draggingIntensity) {
+    if (!draggingIntensity || state.esp32_online) {
       intensitySlider.value = String(clampedSlider);
     }
     potValueChip.textContent = `${state.intensity}%`;
     depthValueLabel.textContent = `${Number(state.depth_mm).toFixed(1)} mm`;
+
+    if (apertureSlider && apertureValueChip) {
+      apertureValueChip.textContent = `${Math.round(apertureScale * 100)}%`;
+    }
+
+    if (freezeBtn && freezeBtnText) {
+      freezeBtn.classList.toggle("is-frozen", frozen);
+      freezeBtn.setAttribute("aria-pressed", frozen ? "true" : "false");
+      freezeBtnText.textContent = frozen ? "UNFREEZE IMAGE" : "FREEZE IMAGE";
+    }
 
     voltageReadout.textContent = `${Number(state.voltage).toFixed(2)} V`;
     currentReadout.textContent = `${state.current_ma} mA`;
@@ -929,7 +981,8 @@
       const resp = await fetch(API_STATE_URL, { cache: "no-store" });
       if (!resp.ok) return;
       const remote = await resp.json();
-      if (draggingIntensity) {
+      // ESP32 hardware telemetry automatically overrides local web drag locks
+      if (draggingIntensity && !remote.esp32_online) {
         delete remote.intensity;
         delete remote.depth_mm;
       }
@@ -942,7 +995,41 @@
     }
   }
 
-  // Dashboard Control Handlers (Zero mouse handlers on nirCanvas)
+  // Mouse Tracking with EMA Smoothing on nirCanvas (disabled during FREEZE IMAGE or active hardware coords)
+  canvas.addEventListener("mousemove", (e) => {
+    if (frozen) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    mouseXNorm = clamp((e.clientX - rect.left) / rect.width, 0.02, 0.98);
+    mouseYNorm = clamp((e.clientY - rect.top) / rect.height, 0.02, 0.98);
+    if (!mouseInside) {
+      mouseInside = true;
+      syncDashboardUI();
+    }
+  });
+
+  canvas.addEventListener("mouseleave", () => {
+    mouseInside = false;
+    if (!frozen) {
+      syncDashboardUI();
+    }
+  });
+
+  if (apertureSlider) {
+    apertureSlider.addEventListener("input", () => {
+      apertureScale = clamp(Number(apertureSlider.value) / 100, 0.55, 1.45);
+      syncDashboardUI();
+    });
+  }
+
+  if (freezeBtn) {
+    freezeBtn.addEventListener("click", () => {
+      frozen = !frozen;
+      syncDashboardUI();
+    });
+  }
+
+  // Dashboard Control Handlers
   modeButtons.forEach((btn) => {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.mode;

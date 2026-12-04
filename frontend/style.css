@@ -180,7 +180,7 @@ body {
   height: 100%;
   display: block;
   background-color: #000000;
-  cursor: default;
+  cursor: crosshair;
 }
 
 /* 4 Corner Optical Focus Marks Only */
@@ -404,6 +404,10 @@ body {
   margin-top: 2px;
 }
 
+.aperture-head {
+  margin-top: 6px;
+}
+
 .metric-key {
   font-size: 0.74rem;
   color: var(--text-secondary);
@@ -474,6 +478,30 @@ body {
 .capture-btn:hover {
   border-color: var(--clinical-accent);
   color: var(--clinical-accent);
+}
+
+.freeze-btn {
+  justify-content: center;
+  color: var(--text-primary);
+}
+
+.freeze-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background-color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.freeze-btn.is-frozen {
+  border-color: #38BDF8;
+  background-color: rgba(56, 189, 248, 0.14);
+  color: #E0F2FE;
+}
+
+.freeze-btn.is-frozen .freeze-dot {
+  background-color: #38BDF8;
+  box-shadow: 0 0 8px #38BDF8;
 }
 
 /* Responsive fallback on narrow screens */

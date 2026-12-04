@@ -109,6 +109,22 @@
             <span class="metric-key">Penetration Depth</span>
             <span class="metric-val mono accent-clinical" id="depthValueLabel">6.5 mm</span>
           </div>
+
+          <div class="section-head aperture-head">
+            <h2 class="section-title">APERTURE</h2>
+            <span class="value-badge mono" id="apertureValueChip">100%</span>
+          </div>
+
+          <input
+            type="range"
+            id="apertureSlider"
+            class="clinical-slider"
+            min="55"
+            max="145"
+            step="1"
+            value="100"
+            aria-label="Optical Beam Aperture Size"
+          />
         </section>
 
         <!-- 3. Aparat & Enerji Telemetriyası -->
@@ -152,6 +168,11 @@
           <button type="button" class="clinical-btn emitter-btn is-on" id="laserToggleBtn">
             <span class="emitter-led" aria-hidden="true"></span>
             <span class="btn-label mono" id="laserToggleText">OPTICAL EMITTER: ON</span>
+          </button>
+
+          <button type="button" class="clinical-btn freeze-btn" id="freezeBtn" aria-pressed="false">
+            <span class="freeze-dot" aria-hidden="true"></span>
+            <span class="btn-label mono" id="freezeBtnText">FREEZE IMAGE</span>
           </button>
 
           <button type="button" class="clinical-btn capture-btn" id="captureBtn">
