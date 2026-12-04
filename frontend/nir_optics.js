@@ -720,28 +720,28 @@
     if (state.esp32_online) {
       navEspBadge.classList.add("is-online");
       navEspBadge.classList.remove("is-waiting");
-      navEspText.textContent = "ESP32: QOŞULUB";
+      navEspText.textContent = "ESP32 TELEMETRY: CONNECTED";
 
       cardEspChip.classList.add("is-online");
       cardEspChip.classList.remove("is-waiting");
-      cardEspChip.textContent = "QOŞULUB";
-      wifiSignalText.textContent = "AKTİV (Wi-Fi)";
+      cardEspChip.textContent = "CONNECTED";
+      wifiSignalText.textContent = "ACTIVE (Wi-Fi)";
     } else {
       navEspBadge.classList.remove("is-online");
       navEspBadge.classList.add("is-waiting");
-      navEspText.textContent = "ESP32: GÖZLƏNİLİR";
+      navEspText.textContent = "WAITING FOR HARDWARE";
 
       cardEspChip.classList.remove("is-online");
       cardEspChip.classList.add("is-waiting");
-      cardEspChip.textContent = "GÖZLƏNİLİR";
-      wifiSignalText.textContent = "STANDBY";
+      cardEspChip.textContent = "STANDBY";
+      wifiSignalText.textContent = "OFFLINE";
     }
 
     const ip = state.server_ip || "127.0.0.1";
-    navIpBadge.textContent = `Wi-Fi IP: ${ip}`;
+    navIpBadge.textContent = `HOST: ${ip}`;
     cardIpText.textContent = `${ip}:5000`;
 
-    gyroStatusText.textContent = state.gyro_online ? "AKTİV (/sensor)" : "MƏRKƏZ FOKUS";
+    gyroStatusText.textContent = state.gyro_online ? "GYRO ACTIVE" : "CENTER LOCK";
 
     modeButtons.forEach((btn) => {
       const selected = btn.dataset.mode === canonicalMode;
@@ -762,11 +762,11 @@
     if (state.laser_active) {
       laserToggleBtn.classList.add("is-on");
       laserToggleBtn.classList.remove("is-off");
-      laserToggleText.textContent = "Skaneri Söndür";
+      laserToggleText.textContent = "OPTICAL EMITTER: ON";
     } else {
       laserToggleBtn.classList.remove("is-on");
       laserToggleBtn.classList.add("is-off");
-      laserToggleText.textContent = "Skaneri Yandır";
+      laserToggleText.textContent = "OPTICAL EMITTER: OFF";
     }
   }
 
