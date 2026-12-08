@@ -137,6 +137,9 @@ class OpticalVisionEngine:
             return self._latest_vein_map_png
 
     def _capture_loop(self) -> None:
+        if hasattr(cv2, "setLogLevel"):
+            cv2.setLogLevel(0)
+
         cap = cv2.VideoCapture(self.camera_index)
         if not cap or not cap.isOpened():
             if cap:
@@ -150,15 +153,20 @@ class OpticalVisionEngine:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         cap.set(cv2.CAP_PROP_FPS, 30)
 
+        consecutive_failures = 0
         try:
             while self._running:
                 ok, frame = cap.read()
                 if not ok or frame is None:
+                    consecutive_failures += 1
                     with self._lock:
                         self._camera_online = False
+                    if consecutive_failures >= 15:
+                        break
                     time.sleep(0.1)
                     continue
 
+                consecutive_failures = 0
                 self.process_frame(frame, is_live_camera=True)
                 time.sleep(0.015)
         finally:
